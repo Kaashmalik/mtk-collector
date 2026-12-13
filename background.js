@@ -1,37 +1,313 @@
 'use strict';
 
+if (typeof importScripts === 'function') importScripts(
+  'lib/normalize.js', 'lib/phone-rules.js', 'lib/selectors.js', 'lib/parse-card.js',
+  'lib/dedupe.js', 'lib/queue.js', 'lib/guard.js', 'lib/store.js'
+);
+
 (() => {
   const ALARM_NAME = 'mtk-collector-tick';
-  const TICK_MINUTES = 0.5;
   const chromeApi = globalThis.chrome;
-
-  async function ensureAlarm() {
-    await chromeApi.alarms.create(ALARM_NAME, { periodInMinutes: TICK_MINUTES });
-  }
-
-  async function handleMessage(message, sender, sendResponse) {
-    if (!message || typeof message.type !== 'string') {
-      sendResponse({ ok: false, error: 'invalid_message' });
-      return;
-    }
-    if (message.type === 'PING') {
-      sendResponse({ ok: true, version: '0.1.0' });
-      return;
-    }
-    sendResponse({ ok: false, error: 'unsupported_message' });
-  }
-
-  chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    Promise.resolve(handleMessage(message, sender, sendResponse)).catch((error) => {
-      sendResponse({ ok: false, error: error.message || 'internal_error' });
+  const ownerPrefix = `worker-${Date.now().toString(36)}`;
+  let ownerSequence = 0;
+  const dailyKey = () => `daily-${new Date().toISOString().slice(0, 10)}`;
+  function scheduleDrive(delayMs) { setTimeout(() => void drive(), delayMs); }
+  function withTimeout(promise, timeoutMs = 20_000) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('message_timeout')), timeoutMs);
+      Promise.resolve(promise).then((value) => { clearTimeout(timer); resolve(value); }, (error) => { clearTimeout(timer); reject(error); });
     });
+  }
+
+  async function state() { return chromeApi.storage.local.get(['running', 'workers', 'settings', 'activeDay']); }
+  async function event(type, details = {}) {
+    try { await MTK.Store.addEvent({ type, details }); } catch (error) { console.error('event write failed', error); }
+  }
+  function searchUrl(job) {
+    const query = `${job.keyword} in ${job.city}`;
+    const offset = Math.max(0, Number(job.page || 1) - 1) * 20;
+    return `https://www.google.com/search?q=${encodeURIComponent(query)}&udm=local&hl=en&gl=${encodeURIComponent(job.cc)}&start=${offset}`;
+  }
+  async function start(jobs = []) {
+    const existing = new Set((await MTK.Store.getAll('jobs')).map((job) => job.job_key));
+    for (const job of jobs) {
+      const jobKey = job.job_key || MTK.jobKey(job);
+      if (!existing.has(jobKey)) await MTK.Store.saveJob({ ...job, job_key: jobKey, status: 'queued', target: job.target || 60, collected: 0, page: 1, attempts: 0 });
+    }
+    await chromeApi.storage.local.set({ running: true });
+    await event('start', { jobs: jobs.length });
+    await drive();
+    return { ok: true };
+  }
+  async function stop(reason = 'user') {
+    await chromeApi.storage.local.set({ running: false, workers: [] });
+    const allJobs = await MTK.Store.getAll('jobs');
+    for (const job of allJobs.filter((entry) => entry.status === 'running')) await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, last_error: reason === 'user' ? '' : reason });
+    const tabs = await chromeApi.tabs.query({});
+    for (const tab of tabs) {
+      const tracked = allJobs.some((job) => job.active_tab_id === tab.id);
+      if (tracked) await chromeApi.tabs.remove(tab.id).catch(() => {});
+    }
+    await event('stop', { reason });
+    return { ok: true };
+  }
+  async function blockDetected(tabId, job, guardState) {
+    const result = MTK.recordBlock(guardState);
+    await chromeApi.storage.local.set({ guard: result, running: false });
+    await MTK.Store.updateJob(job.job_key, { status: 'paused', lease_owner: '', lease_expires_at: 0, last_error: 'block_detected', active_tab_id: tabId });
+    await event('block', { tabId, job_key: job.job_key, cooldown_minutes: MTK.nextCooldown(result.strikes), stopForDay: result.stopForDay });
+    const jobs = await MTK.Store.getAll('jobs');
+    const tabs = await chromeApi.tabs.query({});
+    for (const tab of tabs) {
+      if (tab.id === tabId) continue;
+      const otherJob = jobs.find((entry) => entry.active_tab_id === tab.id);
+      if (otherJob) {
+        await MTK.Store.updateJob(otherJob.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: 'paused_after_block' });
+        await chromeApi.tabs.remove(tab.id).catch(() => {});
+      }
+    }
+    await chromeApi.storage.local.set({ workers: [] });
+  }
+  async function resumeAfterHuman() {
+    const local = await chromeApi.storage.local.get(['guard']);
+    const guard = local.guard || {};
+    const today = dailyKey();
+    if (guard.cooldownUntil > Date.now()) return { ok: false, error: 'cooldown_active' };
+    if (guard.stopForDay && guard.day === today) return { ok: false, error: 'daily_block_limit' };
+    const jobs = await MTK.Store.getAll('jobs');
+    const paused = jobs.filter((job) => job.status === 'paused' && job.last_error === 'block_detected');
+    if (paused.length) await MTK.Store.updateJob(paused[0].job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
+    await chromeApi.storage.local.set({ guard: { ...guard, stopForDay: false, requiresHuman: false }, running: true });
+    await event('human_resumed', { job_key: paused[0]?.job_key || '' });
+    await drive();
+    return { ok: true };
+  }
+  async function collectPage(tabId, job, response) {
+    if (!response || response.error) {
+      await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: response?.error || 'no_content_response' });
+      await chromeApi.tabs.remove(tabId).catch(() => {});
+      await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
+      await event('content_error', { job_key: job.job_key, error: response?.error || 'no_content_response' });
+      return;
+    }
+    if (response.blocked) {
+      const local = await chromeApi.storage.local.get(['guard']);
+      await blockDetected(tabId, job, local.guard || {});
+      return;
+    }
+    if (response.drift) {
+      await MTK.Store.updateJob(job.job_key, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, last_error: 'parser_drift' });
+      await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
+      await event('parser_drift', { job_key: job.job_key, card_count: response.cardCount || 0 });
+      return;
+    }
+    let collected = Number(job.collected || 0);
+    let pageAdded = 0;
+    const settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
+    const pageIds = (response.records || []).map((record) => record.place_id).filter(Boolean);
+    const previousIds = job.last_page_ids || [];
+    const overlap = pageIds.length ? pageIds.filter((placeId) => previousIds.includes(placeId)).length / Math.max(1, previousIds.length) : 0;
+    const repeatedPage = previousIds.length > 0 && overlap >= 0.7;
+    for (const raw of response.records || []) {
+      if (raw.sponsored && !settings.includeSponsored) continue;
+      const record = { ...raw, country_code: job.cc, city: job.city, region: job.region || '', collected_from_country: settings.collectedFromCountry || '', last_seen: new Date().toISOString(), freshness: 'unverified' };
+      record.confidence = record.phone ? 0.75 : (record.name && record.address ? 0.5 : 0.4);
+      record.field_sources = Object.fromEntries(['name', 'category', 'rating', 'review_count', 'address', 'phone', 'place_id', 'cid'].filter((field) => record[field] != null && record[field] !== '').map((field) => [field, { v: record[field], src: 'card', at: record.last_seen, conf: 0.85 }]));
+      if (record.phone) {
+        const parsedPhone = MTK.parsePhone(record.phone, job.cc);
+        record.phone_e164 = parsedPhone.e164;
+        record.phone_type = parsedPhone.type;
+      }
+      const duplicate = await MTK.Store.findDuplicate(record);
+      if (duplicate) {
+        record.lead_key = duplicate.lead_key;
+        await MTK.Store.saveLead(record);
+        if (record.place_id) await MTK.Store.markSeen(record.place_id);
+        continue;
+      }
+      record.lead_key = await MTK.leadKey(record);
+      await MTK.Store.saveLead(record);
+      if (record.place_id) await MTK.Store.markSeen(record.place_id);
+      collected += 1;
+      pageAdded += 1;
+    }
+    const nextPage = Number(job.page || 1) + 1;
+    const emptyPages = pageAdded === 0 ? Number(job.empty_pages || 0) + 1 : 0;
+    await MTK.Store.saveCheckpoint(job.job_key, { page: Number(job.page || 1), index: Number(response.cardCount || 0) });
+    const done = collected >= Number(job.target || 60) || !response.hasNext || repeatedPage || emptyPages >= 3;
+    const updated = await MTK.Store.updateJob(job.job_key, { collected, empty_pages: emptyPages, last_page_ids: pageIds, page: done ? Number(job.page || 1) : nextPage, status: done ? 'done' : 'running', lease_owner: done ? '' : job.lease_owner, lease_expires_at: done ? 0 : Date.now() + 120_000, active_tab_id: done ? null : tabId, last_error: repeatedPage ? 'repeated_page_end' : '' });
+    const stats = await chromeApi.storage.local.get(['stats']);
+    const delta = Math.max(0, collected - Number(job.collected || 0));
+    const daily = stats.stats?.daily?.date === dailyKey() ? stats.stats.daily : { date: dailyKey(), leads: 0 };
+    await chromeApi.storage.local.set({ stats: { ...(stats.stats || {}), leads: (stats.stats?.leads || 0) + delta, jobs: (stats.stats?.jobs || 0) + (done ? 1 : 0), daily: { ...daily, leads: daily.leads + delta } } });
+    if (done) {
+      await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
+      await chromeApi.tabs.remove(tabId).catch(() => {});
+      await event('job_done', { job_key: job.job_key, collected });
+      await drive();
+    } else {
+      const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+      const gap = MTK.randomGap();
+      await chromeApi.storage.local.set({ workers: workers.map((worker) => worker.tabId === tabId ? { ...worker, nextActionAt: Date.now() + gap, nextPage: nextPage } : worker) });
+      await MTK.Store.updateJob(job.job_key, updated);
+      scheduleDrive(gap);
+    }
+  }
+  async function scanTab(tabId, job) {
+    const tabUrl = (await chromeApi.tabs.get(tabId)).url || '';
+    const currentWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+    const currentWorker = currentWorkers.find((worker) => worker.tabId === tabId);
+    if (currentWorker?.scanning) return;
+    if (currentWorker) await chromeApi.storage.local.set({ workers: currentWorkers.map((worker) => worker.tabId === tabId ? { ...worker, scanning: true } : worker) });
+    try {
+      const response = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'SCAN_PAGE', query: { keyword: job.keyword, city: job.city, cc: job.cc, page: job.page, url: tabUrl } }));
+      await collectPage(tabId, job, response);
+    } catch (error) {
+      try {
+        await chromeApi.scripting.executeScript({ target: { tabId }, files: ['shared.js', 'lib/normalize.js', 'lib/selectors.js', 'lib/parse-card.js', 'lib/guard.js', 'content.js'] });
+        const response = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'SCAN_PAGE', query: { keyword: job.keyword, city: job.city, cc: job.cc, page: job.page, url: tabUrl } }));
+        await collectPage(tabId, job, response);
+      } catch (retryError) {
+        await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: retryError.message });
+        await chromeApi.tabs.remove(tabId).catch(() => {});
+        await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
+        await event('content_unavailable', { job_key: job.job_key, reason: retryError.message });
+      }
+    } finally {
+      const latestWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+      if (latestWorkers.some((worker) => worker.tabId === tabId)) {
+        await chromeApi.storage.local.set({ workers: latestWorkers.map((worker) => worker.tabId === tabId ? { ...worker, scanning: false } : worker) });
+      }
+    }
+  }
+  async function drive() {
+    const current = await state();
+    if (!current.running) return;
+    const local = await chromeApi.storage.local.get(['guard', 'stats', 'workers']);
+    let guard = local.guard || {};
+    const todayKey = dailyKey();
+    if (guard.day !== todayKey && guard.stopForDay) {
+      guard = { ...guard, day: todayKey, blocksToday: 0, stopForDay: false };
+      await chromeApi.storage.local.set({ guard });
+    }
+    if (Number(guard.cooldownUntil || 0) > Date.now() || guard.stopForDay || guard.requiresHuman) return;
+    const daily = local.stats?.daily || {};
+    const today = daily.date === dailyKey() ? daily : { date: dailyKey(), leads: 0 };
+    if (Number(today.leads || 0) >= MTK.GUARD_DEFAULTS.dailyLeadCap) {
+      await chromeApi.storage.local.set({ running: false });
+      await event('daily_cap', { cap: MTK.GUARD_DEFAULTS.dailyLeadCap });
+      return;
+    }
+    const workers = local.workers || [];
+    for (const worker of workers) {
+      const jobs = await MTK.Store.getAll('jobs');
+      const job = jobs.find((entry) => entry.job_key === worker.job_key);
+      if (!job) continue;
+      try {
+        const tab = await chromeApi.tabs.get(worker.tabId);
+        if (tab.discarded) await chromeApi.tabs.update(worker.tabId, { url: tab.url, active: false });
+        await MTK.Store.updateJob(job.job_key, { heartbeat_at: Date.now(), lease_expires_at: Date.now() + 120_000, lease_owner: worker.owner });
+        if (worker.nextActionAt && worker.nextActionAt <= Date.now()) {
+          const response = await withTimeout(chromeApi.tabs.sendMessage(worker.tabId, { type: 'NEXT_PAGE' }));
+          if (!response?.ok) throw new Error(response?.error || 'pagination_not_verified');
+          const currentWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+          await chromeApi.storage.local.set({ workers: currentWorkers.map((entry) => entry.tabId === worker.tabId ? { ...entry, nextActionAt: 0 } : entry) });
+          await scanTab(worker.tabId, job);
+        }
+      } catch (error) {
+        await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: error.message || 'tab_unavailable' });
+        await chromeApi.tabs.remove(worker.tabId).catch(() => {});
+        const currentWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+        await chromeApi.storage.local.set({ workers: currentWorkers.filter((entry) => entry.tabId !== worker.tabId) });
+        await event('tab_reaped', { job_key: worker.job_key, reason: error.message || 'tab_unavailable' });
+      }
+    }
+    const refreshed = (await chromeApi.storage.local.get(['workers'])).workers || [];
+    while (refreshed.length < MTK.GUARD_DEFAULTS.maxTabs) {
+      const owner = `${ownerPrefix}-${++ownerSequence}`;
+      const job = await MTK.Store.claimNextJob(owner);
+      if (!job) break;
+      const tab = await chromeApi.tabs.create({ url: searchUrl(job), active: false });
+      job.active_tab_id = tab.id;
+      await MTK.Store.updateJob(job.job_key, { active_tab_id: tab.id });
+      refreshed.push({ tabId: tab.id, job_key: job.job_key, owner, nextActionAt: 0 });
+      await chromeApi.storage.local.set({ workers: refreshed });
+    }
+  }
+  async function handleMessage(message, sender, sendResponse) {
+    try {
+      if (!message || typeof message.type !== 'string') return sendResponse({ ok: false, error: 'invalid_message' });
+      if (message.type === 'PING') return sendResponse({ ok: true, version: '0.1.0' });
+      if (message.type === 'GET_STATE') {
+        const stored = await chromeApi.storage.local.get(['running', 'stats', 'settings', 'guard', 'workers']);
+        const [leads, jobs, events] = await Promise.all([MTK.Store.getAll('leads'), MTK.Store.getAll('jobs'), MTK.Store.getAll('events')]);
+        return sendResponse({ ok: true, ...stored, counts: { leads: leads.length, jobs: jobs.length, queued: jobs.filter((job) => job.status === 'queued').length }, events: events.slice(-50) });
+      }
+      if (message.type === 'ADD_JOBS') {
+        const existing = new Set((await MTK.Store.getAll('jobs')).map((job) => job.job_key));
+        let added = 0;
+        for (const job of message.jobs || []) {
+          const jobKey = job.job_key || MTK.jobKey(job);
+          if (existing.has(jobKey)) continue;
+          await MTK.Store.saveJob({ ...job, job_key: jobKey, status: 'queued', target: job.target || 60, collected: 0, page: 1, attempts: 0 });
+          added += 1;
+        }
+        await event('queue_added', { count: added });
+        return sendResponse({ ok: true });
+      }
+      if (message.type === 'START') return sendResponse(await start(message.jobs || []));
+      if (message.type === 'STOP') return sendResponse(await stop());
+      if (message.type === 'RESUME_AFTER_HUMAN') return sendResponse(await resumeAfterHuman());
+      if (message.type === 'PAGE_READY') {
+        const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+        const worker = workers.find((entry) => entry.tabId === sender.tab?.id);
+        if (worker) {
+          const job = (await MTK.Store.getAll('jobs')).find((entry) => entry.job_key === worker.job_key);
+          if (job) await scanTab(sender.tab.id, job);
+        }
+        return sendResponse({ ok: true });
+      }
+      return sendResponse({ ok: false, error: 'unsupported_message' });
+    } catch (error) {
+      await event('message_error', { type: message?.type, reason: error.message });
+      return sendResponse({ ok: false, error: error.message || 'internal_error' });
+    }
+  }
+  chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    void handleMessage(message, sender, sendResponse);
     return true;
   });
-
-  chromeApi.runtime.onInstalled.addListener(ensureAlarm);
-  chromeApi.runtime.onStartup.addListener(ensureAlarm);
-  chromeApi.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === ALARM_NAME) void ensureAlarm();
+  chromeApi.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.status !== 'complete' || !/^https:\/\/(www\.)?google\.com\//.test(tab.url || '')) return;
+    void chromeApi.storage.local.get(['workers']).then(async ({ workers = [] }) => {
+      const worker = workers.find((entry) => entry.tabId === tabId);
+      if (!worker) return;
+      const job = (await MTK.Store.getAll('jobs')).find((entry) => entry.job_key === worker.job_key);
+      if (job) await scanTab(tabId, job);
+    });
   });
-  void ensureAlarm();
+  chromeApi.alarms.onAlarm.addListener((alarm) => { if (alarm.name === ALARM_NAME) void drive(); });
+  chromeApi.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+    void chromeApi.storage.local.get(['workers']).then(async ({ workers = [] }) => {
+      const worker = workers.find((entry) => entry.tabId === removedTabId);
+      if (!worker) return;
+      await chromeApi.storage.local.set({ workers: workers.map((entry) => entry.tabId === removedTabId ? { ...entry, tabId: addedTabId } : entry) });
+      const job = (await MTK.Store.getAll('jobs')).find((entry) => entry.job_key === worker.job_key);
+      if (job) await MTK.Store.updateJob(job.job_key, { active_tab_id: addedTabId });
+    });
+  });
+  chromeApi.tabs.onRemoved.addListener((tabId) => {
+    void chromeApi.storage.local.get(['workers']).then(async ({ workers = [] }) => {
+      const worker = workers.find((entry) => entry.tabId === tabId);
+      if (!worker) return;
+      await chromeApi.storage.local.set({ workers: workers.filter((entry) => entry.tabId !== tabId) });
+      const jobs = await MTK.Store.getAll('jobs');
+      const job = jobs.find((entry) => entry.job_key === worker.job_key);
+      if (job?.status === 'running') await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: 'tab_closed' });
+    });
+  });
+  chromeApi.runtime.onInstalled.addListener(() => void chromeApi.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 }));
+  chromeApi.runtime.onStartup.addListener(() => void chromeApi.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 }));
+  void chromeApi.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
+  void chromeApi.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
 })();

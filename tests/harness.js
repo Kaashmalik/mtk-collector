@@ -82,7 +82,7 @@ function createChrome() {
         return structuredClone(state.tabs.get(id));
       },
       async query(queryInfo = {}) {
-        return [...state.tabs.values()].filter((tab) => queryInfo.url == null || tab.url === queryInfo.url).map(structuredClone);
+        return [...state.tabs.values()].filter((tab) => queryInfo.url == null || tab.url === queryInfo.url).map((tab) => structuredClone(tab));
       },
       async remove(ids) {
         for (const id of [].concat(ids)) {
@@ -118,6 +118,7 @@ function loadSource(relativePath, options = {}) {
     TextDecoder,
     Blob,
     structuredClone,
+    crypto: require('node:crypto').webcrypto,
     setTimeout,
     clearTimeout,
     setInterval,
@@ -129,8 +130,33 @@ function loadSource(relativePath, options = {}) {
   return { context, chrome, state };
 }
 
+function loadSources(relativePaths, options = {}) {
+  const fake = options.fake ?? createChrome();
+  const context = vm.createContext({
+    chrome: fake.chrome,
+    console,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    Blob,
+    structuredClone,
+    crypto: require('node:crypto').webcrypto,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    ...options.globals
+  });
+  for (const relativePath of relativePaths) {
+    const filename = path.resolve(__dirname, '..', relativePath);
+    vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
+  }
+  return { context, chrome: fake.chrome, state: fake.state };
+}
+
 function loadScriptText(relativePath) {
   return fs.readFileSync(path.resolve(__dirname, '..', relativePath), 'utf8');
 }
 
-module.exports = { createChrome, eventSlot, loadSource, loadScriptText };
+module.exports = { createChrome, eventSlot, loadSource, loadSources, loadScriptText };

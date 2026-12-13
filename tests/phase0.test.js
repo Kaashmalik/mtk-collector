@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { createChrome, loadSource } = require('./harness');
+const { createChrome, loadSource, loadSources } = require('./harness');
 
 const root = path.resolve(__dirname, '..');
 
@@ -45,8 +45,11 @@ test('background responds to ping and creates its recurring alarm', async () => 
 });
 
 test('content script recognizes block pages without interacting with them', () => {
-  const context = vm.createContext({ location: { href: 'https://www.google.com/sorry/index' }, document: { querySelector: () => null, body: { innerText: '' } } });
-  vm.runInContext(fs.readFileSync(path.join(root, 'content.js'), 'utf8'), context);
+  const fake = createChrome();
+  const { context } = loadSources(['lib/normalize.js', 'lib/selectors.js', 'lib/parse-card.js', 'lib/guard.js', 'content.js'], {
+    fake,
+    globals: { location: { href: 'https://www.google.com/sorry/index' }, document: { querySelector: () => null, body: { innerText: '' } } }
+  });
   assert.equal(context.MTKContent.detectBlock(), true);
 });
 

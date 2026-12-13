@@ -15,3 +15,16 @@ not use Drive, OpenAI, QC, or legacy review-oriented Sheet behavior.
   human to resolve the page. Two blocks in one day stop collection for that day.
 - Keep defaults at two tabs, randomized 4–9-second action gaps, and 300 leads/day.
 - Use a separate Chrome profile not signed in to Google. Never bypass blocks.
+
+## Phase 1 implementation notes
+
+The service worker owns the local IndexedDB queue and lead writes. Leads are saved
+before page checkpoints advance; job leases expire after two minutes and receive
+heartbeats while tabs are active. A single block pauses the queue, leaves that page
+open for the human, and applies the escalating cooldown; explicit human confirmation
+is required before resuming. A second block that day stops work for the day.
+
+Parser unit tests use synthetic DOM objects because no real saved Google result pages
+were available in this workspace. Phase 1 live acceptance (real-page accuracy, a
+40-lead pilot, worker-kill recovery, and a real block-page fixture) remains pending
+manual Chrome validation. No live result counts are inferred from tests.

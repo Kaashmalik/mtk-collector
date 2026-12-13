@@ -37,7 +37,7 @@
         "https://www.google.com/maps*",
         "https://google.com/maps*"
       ],
-      "js": ["content.js"],
+      "js": ["shared.js", "lib/normalize.js", "lib/selectors.js", "lib/parse-card.js", "lib/guard.js", "content.js"],
       "run_at": "document_idle"
     }
   ]
