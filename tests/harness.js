@@ -21,7 +21,7 @@ function eventSlot() {
 }
 
 function createChrome() {
-  const state = { local: {}, session: {}, tabs: new Map(), alarms: new Map(), downloads: [] };
+  const state = { local: {}, session: {}, tabs: new Map(), alarms: new Map(), downloads: [], grantedOrigins: [], offscreen: false };
   let nextTabId = 1;
   const chrome = {
     runtime: {
@@ -31,15 +31,13 @@ function createChrome() {
       onStartup: eventSlot(),
       sendMessage: async (message) => new Promise((resolve, reject) => {
         let settled = false;
-        const callback = (response) => { settled = true; resolve(response); };
+        let expectsAsync = false;
+        const timer = setTimeout(() => { if (!settled) { settled = true; reject(new Error('No response from message listener')); } }, 1000);
+        const callback = (response) => { if (!settled) { settled = true; clearTimeout(timer); resolve(response); } };
         try {
-          for (const listener of chrome.runtime.onMessage.listeners()) {
-            const keepOpen = listener(message, { id: 'test' }, callback);
-            if (!keepOpen && !settled) { settled = true; resolve(undefined); }
-          }
-          if (!chrome.runtime.onMessage.size && !settled) resolve(undefined);
-        } catch (error) { reject(error); }
-        setTimeout(() => { if (!settled) reject(new Error('No response from message listener')); }, 100);
+          for (const listener of chrome.runtime.onMessage.listeners()) expectsAsync = listener(message, { id: 'test' }, callback) === true || expectsAsync;
+          if (!expectsAsync && !settled) { settled = true; clearTimeout(timer); resolve(undefined); }
+        } catch (error) { clearTimeout(timer); reject(error); }
       })
     },
     storage: {
@@ -101,7 +99,11 @@ function createChrome() {
     scripting: { async executeScript() { return []; } },
     sidePanel: { async setPanelBehavior() {}, async open() {} },
     downloads: { async download(options) { state.downloads.push(structuredClone(options)); return state.downloads.length; } },
-    offscreen: { async createDocument() {}, async closeDocument() {}, async hasDocument() { return false; } }
+    permissions: {
+      async request({ origins = [] } = {}) { state.grantedOrigins = [...new Set([...state.grantedOrigins, ...origins])]; return true; },
+      async contains({ origins = [] } = {}) { return origins.every((origin) => state.grantedOrigins.includes(origin)); }
+    },
+    offscreen: { async createDocument() { state.offscreen = true; }, async closeDocument() { state.offscreen = false; }, async hasDocument() { return state.offscreen; } }
   };
   return { chrome, state };
 }

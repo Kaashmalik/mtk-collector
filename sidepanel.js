@@ -28,10 +28,13 @@ async function refresh() {
   statusNode.textContent = running ? 'Running' : 'Ready';
   startButton.disabled = running || state.counts.queued === 0;
   stopButton.disabled = !running;
-  document.getElementById('counts').textContent = `${state.counts.leads} leads · ${state.counts.queued} queued · ${state.counts.jobs} jobs`;
+  document.getElementById('counts').textContent = `${state.counts.leads} leads · ${state.counts.phones} phones · ${state.counts.websites} websites · ${state.counts.emails} emails · ${state.counts.queued} queued`;
   const guard = state.guard || {};
   document.getElementById('guard').textContent = guard.stopForDay ? 'Stopped for today after two block pages.' : guard.cooldownUntil > Date.now() ? `Cooling down until ${new Date(guard.cooldownUntil).toLocaleTimeString()}` : guard.requiresHuman ? 'Resolve the open page yourself, then resume here.' : '';
   document.getElementById('resume-block').disabled = !guard.requiresHuman || guard.cooldownUntil > Date.now() || (guard.stopForDay && guard.day === new Date().toISOString().slice(0, 10));
+  const websiteEnabled = state.settings?.websiteEnrichment === true && await chrome.permissions.contains({ origins: ['https://*/*'] });
+  document.getElementById('website-status').textContent = websiteEnabled ? 'On' : 'Off';
+  document.getElementById('enable-websites').textContent = websiteEnabled ? 'Disable website enrichment' : 'Enable website enrichment';
 }
 
 (async () => {
@@ -64,5 +67,14 @@ startButton.addEventListener('click', async () => {
 });
 stopButton.addEventListener('click', async () => { await request('STOP'); await refresh(); });
 document.getElementById('resume-block').addEventListener('click', async () => { await request('RESUME_AFTER_HUMAN'); await refresh(); });
+document.getElementById('enable-websites').addEventListener('click', async () => {
+  const stored = await chrome.storage.local.get(['settings']);
+  const currentlyEnabled = stored.settings?.websiteEnrichment === true;
+  let granted = await chrome.permissions.contains({ origins: ['https://*/*'] });
+  if (!currentlyEnabled && !granted) granted = await chrome.permissions.request({ origins: ['https://*/*'] });
+  await chrome.storage.local.set({ settings: { ...(stored.settings || {}), websiteEnrichment: !currentlyEnabled && granted } });
+  document.getElementById('website-status').textContent = !currentlyEnabled && granted ? 'On' : 'Off';
+  await refresh();
+});
 chrome.storage.onChanged.addListener(() => void refresh());
 setInterval(() => void refresh(), 5000);

@@ -2,7 +2,7 @@
 
 if (typeof importScripts === 'function') importScripts(
   'lib/normalize.js', 'lib/phone-rules.js', 'lib/selectors.js', 'lib/parse-card.js',
-  'lib/dedupe.js', 'lib/queue.js', 'lib/guard.js', 'lib/store.js'
+  'lib/dedupe.js', 'lib/queue.js', 'lib/guard.js', 'lib/parse-panel.js', 'lib/store.js'
 );
 
 (() => {
@@ -82,6 +82,44 @@ if (typeof importScripts === 'function') importScripts(
     await drive();
     return { ok: true };
   }
+  async function enrichWebsite(record, tabId, job) {
+    const stored = await chromeApi.storage.local.get(['settings']);
+    if (!stored.settings?.websiteEnrichment || !record.website || record.email || record.email_list?.length) return record;
+    const granted = await chromeApi.permissions.contains({ origins: ['https://*/*'] });
+    if (!granted) { await event('website_permission_missing', { lead_key: record.lead_key }); return record; }
+    if (!await chromeApi.offscreen.hasDocument()) {
+      await chromeApi.offscreen.createDocument({ url: 'offscreen.html', reasons: ['DOM_PARSER'], justification: 'Parse the business website HTML selected by the user for public contact details.' });
+    }
+    try {
+      const result = await withTimeout(chromeApi.runtime.sendMessage({ target: 'offscreen', type: 'ENRICH_WEBSITE', website: record.website }), 60_000);
+      if (result?.blocked) {
+        await event('website_block', { lead_key: record.lead_key, reason: result.reason || 'challenge_page' });
+        await chromeApi.tabs.update(tabId, { url: record.website, active: true }).catch(() => {});
+        const guardState = (await chromeApi.storage.local.get(['guard'])).guard || {};
+        await blockDetected(tabId, job, guardState);
+        return { ...record, _blocked: true };
+      }
+      if (!result?.ok) {
+        await event('website_failed', { lead_key: record.lead_key, reason: result?.reason || 'no_offscreen_response' });
+        const failed = { ...record, stages: { ...(record.stages || {}), website: 'failed' } };
+        await MTK.Store.saveLead(failed);
+        return failed;
+      }
+      const { ok: _ok, ...websiteData } = result;
+      const now = new Date().toISOString();
+      const enriched = { ...record, ...websiteData, has_online_booking: Boolean(result.booking_providers?.length), booking_provider: result.booking_providers?.[0] || '', last_seen: now, stages: { ...(record.stages || {}), website: 'done' } };
+      enriched.field_sources = { ...(record.field_sources || {}) };
+      for (const field of ['email', 'email_list', 'whatsapp_link', 'social_links', 'website_alive']) {
+        if (result[field] != null && result[field] !== '' && (!Array.isArray(result[field]) || result[field].length)) enriched.field_sources[field] = { v: result[field], src: 'website', at: now, conf: 0.95 };
+      }
+      enriched.confidence = enriched.phone && enriched.website_alive === 'yes' ? 0.95 : enriched.confidence;
+      await MTK.Store.saveLead(enriched);
+      return enriched;
+    } catch (error) {
+      await event('website_failed', { lead_key: record.lead_key, reason: error.message || 'website_stage_error' });
+      return { ...record, stages: { ...(record.stages || {}), website: 'failed' } };
+    }
+  }
   async function collectPage(tabId, job, response) {
     if (!response || response.error) {
       await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: response?.error || 'no_content_response' });
@@ -108,9 +146,12 @@ if (typeof importScripts === 'function') importScripts(
     const previousIds = job.last_page_ids || [];
     const overlap = pageIds.length ? pageIds.filter((placeId) => previousIds.includes(placeId)).length / Math.max(1, previousIds.length) : 0;
     const repeatedPage = previousIds.length > 0 && overlap >= 0.7;
+    const savedRecords = [];
     for (const raw of response.records || []) {
       if (raw.sponsored && !settings.includeSponsored) continue;
+      const cardIndex = raw.card_index;
       const record = { ...raw, country_code: job.cc, city: job.city, region: job.region || '', collected_from_country: settings.collectedFromCountry || '', last_seen: new Date().toISOString(), freshness: 'unverified' };
+      delete record.card_index;
       record.confidence = record.phone ? 0.75 : (record.name && record.address ? 0.5 : 0.4);
       record.field_sources = Object.fromEntries(['name', 'category', 'rating', 'review_count', 'address', 'phone', 'place_id', 'cid'].filter((field) => record[field] != null && record[field] !== '').map((field) => [field, { v: record[field], src: 'card', at: record.last_seen, conf: 0.85 }]));
       if (record.phone) {
@@ -119,17 +160,53 @@ if (typeof importScripts === 'function') importScripts(
         record.phone_type = parsedPhone.type;
       }
       const duplicate = await MTK.Store.findDuplicate(record);
-      if (duplicate) {
-        record.lead_key = duplicate.lead_key;
-        await MTK.Store.saveLead(record);
-        if (record.place_id) await MTK.Store.markSeen(record.place_id);
-        continue;
-      }
-      record.lead_key = await MTK.leadKey(record);
-      await MTK.Store.saveLead(record);
+      if (duplicate) record.lead_key = duplicate.lead_key;
+      else record.lead_key = await MTK.leadKey(record);
+      const saved = await MTK.Store.saveLead(record);
       if (record.place_id) await MTK.Store.markSeen(record.place_id);
-      collected += 1;
-      pageAdded += 1;
+      savedRecords.push({ record: saved, cardIndex });
+      if (!duplicate) { collected += 1; pageAdded += 1; }
+    }
+    let panelCount = 0;
+    for (const entry of savedRecords) {
+      if (panelCount >= 8 || !MTK.panelWorthOpening(entry.record)) continue;
+      panelCount += 1;
+      await new Promise((resolve) => setTimeout(resolve, MTK.randomGap()));
+      try {
+        const panelResult = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'READ_PANEL', cardIndex: entry.cardIndex, name: entry.record.name }), 10_000);
+        if (panelResult?.blocked) {
+          const local = await chromeApi.storage.local.get(['guard']);
+          await blockDetected(tabId, job, local.guard || {});
+          return;
+        }
+        if (!panelResult?.panel) {
+          await event('panel_skipped', { job_key: job.job_key, reason: panelResult?.error || 'panel_not_verified' });
+          continue;
+        }
+        const panel = panelResult.panel;
+        const enriched = { ...entry.record, field_sources: { ...(entry.record.field_sources || {}), ...(panel.field_sources || {}) }, stages: { ...(entry.record.stages || {}), panel: 'done' } };
+        for (const field of ['name', 'category', 'address', 'phone', 'website', 'hours', 'plus_code', 'cid', 'place_id', 'closed']) {
+          const oldSource = entry.record.field_sources?.[field] || {};
+          const newSource = panel.field_sources?.[field] || {};
+          if (panel[field] && (!enriched[field] || (Number(newSource.conf || 0) >= Number(oldSource.conf || 0) && (Date.parse(newSource.at || '') || 0) >= (Date.parse(oldSource.at || '') || 0)))) enriched[field] = panel[field];
+        }
+        enriched.has_website = enriched.website ? 'yes' : 'no';
+        if (enriched.phone) {
+          const parsedPhone = MTK.parsePhone(enriched.phone, job.cc);
+          enriched.phone_e164 = parsedPhone.e164 || enriched.phone_e164 || '';
+          enriched.phone_type = parsedPhone.type;
+        }
+        enriched.confidence = enriched.website && enriched.phone ? 0.95 : enriched.phone ? 0.85 : enriched.confidence;
+        await MTK.Store.saveLead(enriched);
+        entry.record = enriched;
+      } catch (error) {
+        await event('panel_skipped', { job_key: job.job_key, reason: error.message });
+      }
+    }
+    for (const entry of savedRecords) {
+      const enriched = await enrichWebsite(entry.record, tabId, job);
+      if (enriched._blocked) return;
+      entry.record = enriched;
     }
     const nextPage = Number(job.page || 1) + 1;
     const emptyPages = pageAdded === 0 ? Number(job.empty_pages || 0) + 1 : 0;
@@ -164,7 +241,7 @@ if (typeof importScripts === 'function') importScripts(
       await collectPage(tabId, job, response);
     } catch (error) {
       try {
-        await chromeApi.scripting.executeScript({ target: { tabId }, files: ['shared.js', 'lib/normalize.js', 'lib/selectors.js', 'lib/parse-card.js', 'lib/guard.js', 'content.js'] });
+        await chromeApi.scripting.executeScript({ target: { tabId }, files: ['shared.js', 'lib/normalize.js', 'lib/selectors.js', 'lib/parse-card.js', 'lib/guard.js', 'lib/parse-panel.js', 'content.js'] });
         const response = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'SCAN_PAGE', query: { keyword: job.keyword, city: job.city, cc: job.cc, page: job.page, url: tabUrl } }));
         await collectPage(tabId, job, response);
       } catch (retryError) {
@@ -241,7 +318,7 @@ if (typeof importScripts === 'function') importScripts(
       if (message.type === 'GET_STATE') {
         const stored = await chromeApi.storage.local.get(['running', 'stats', 'settings', 'guard', 'workers']);
         const [leads, jobs, events] = await Promise.all([MTK.Store.getAll('leads'), MTK.Store.getAll('jobs'), MTK.Store.getAll('events')]);
-        return sendResponse({ ok: true, ...stored, counts: { leads: leads.length, jobs: jobs.length, queued: jobs.filter((job) => job.status === 'queued').length }, events: events.slice(-50) });
+        return sendResponse({ ok: true, ...stored, counts: { leads: leads.length, jobs: jobs.length, queued: jobs.filter((job) => job.status === 'queued').length, phones: leads.filter((lead) => Boolean(lead.phone || lead.phone_e164)).length, websites: leads.filter((lead) => Boolean(lead.website) || lead.has_website === 'yes').length, emails: leads.filter((lead) => Boolean(lead.email) || Boolean(lead.email_list?.length)).length }, events: events.slice(-50) });
       }
       if (message.type === 'ADD_JOBS') {
         const existing = new Set((await MTK.Store.getAll('jobs')).map((job) => job.job_key));
@@ -274,6 +351,7 @@ if (typeof importScripts === 'function') importScripts(
     }
   }
   chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.target === 'offscreen') return false;
     void handleMessage(message, sender, sendResponse);
     return true;
   });

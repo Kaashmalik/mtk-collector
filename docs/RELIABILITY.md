@@ -28,3 +28,11 @@ Parser unit tests use synthetic DOM objects because no real saved Google result 
 were available in this workspace. Phase 1 live acceptance (real-page accuracy, a
 40-lead pilot, worker-kill recovery, and a real block-page fixture) remains pending
 manual Chrome validation. No live result counts are inferred from tests.
+
+Phase 2 panel reads are name-verified and capped at eight per page. Website
+fetching is off until the user grants optional HTTPS host access and enables it in
+the side panel. The offscreen parser refuses social, messaging, directory, login,
+and DRAP hosts; it follows same-host HTTPS redirects only, checks robots rules,
+uses a 15-second timeout, caps each response at 2 MiB, and fetches at most the
+homepage plus two same-host contact pages with at least one second between requests.
+429/403/challenge responses pause the job and require the same human cooldown flow.
