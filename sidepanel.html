@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MTK Collector</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <main>
+    <header><h1>MTK Collector</h1><p>Local, browser-only business collection</p></header>
+    <section aria-labelledby="status-heading">
+      <h2 id="status-heading">Status</h2>
+      <p id="status" role="status">Ready</p>
+      <div class="actions"><button id="start" type="button">Start</button><button id="stop" type="button" disabled>Stop</button></div>
+    </section>
+    <section aria-labelledby="queue-heading"><h2 id="queue-heading">Queue</h2><p>Campaign controls will appear here.</p></section>
+    <section aria-labelledby="counts-heading"><h2 id="counts-heading">Today</h2><p id="counts">0 leads · 0 jobs</p></section>
+  </main>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

@@ -1,0 +1,72 @@
+{
+  "countries": {
+    "PK": {
+      "name": "Pakistan",
+      "dial": "92",
+      "timezone": "Asia/Karachi",
+      "currency": "PKR",
+      "whatsapp_primary": true
+    },
+    "AE": {
+      "name": "United Arab Emirates",
+      "dial": "971",
+      "timezone": "Asia/Dubai",
+      "currency": "AED",
+      "whatsapp_primary": true
+    },
+    "SA": {
+      "name": "Saudi Arabia",
+      "dial": "966",
+      "timezone": "Asia/Riyadh",
+      "currency": "SAR",
+      "whatsapp_primary": true
+    },
+    "GB": {
+      "name": "United Kingdom",
+      "dial": "44",
+      "timezone": "Europe/London",
+      "currency": "GBP",
+      "whatsapp_primary": false
+    },
+    "US": {
+      "name": "United States & Canada",
+      "dial": "1",
+      "timezone": "America/New_York",
+      "currency": "USD",
+      "whatsapp_primary": false
+    },
+    "CA": {
+      "name": "Canada",
+      "dial": "1",
+      "timezone": "America/Toronto",
+      "currency": "CAD",
+      "whatsapp_primary": false
+    }
+  },
+  "cities": [
+    { "id": "lahore", "name": "Lahore", "country": "PK", "region": "Punjab", "priority": 1 },
+    { "id": "karachi", "name": "Karachi", "country": "PK", "region": "Sindh", "priority": 2 },
+    { "id": "islamabad", "name": "Islamabad", "country": "PK", "region": "Islamabad Capital Territory", "priority": 2 },
+    { "id": "faisalabad", "name": "Faisalabad", "country": "PK", "region": "Punjab", "priority": 3 },
+    { "id": "rawalpindi", "name": "Rawalpindi", "country": "PK", "region": "Punjab", "priority": 3 },
+    { "id": "multan", "name": "Multan", "country": "PK", "region": "Punjab", "priority": 3 },
+    { "id": "dubai", "name": "Dubai", "country": "AE", "region": "Dubai", "priority": 1 },
+    { "id": "abudhabi", "name": "Abu Dhabi", "country": "AE", "region": "Abu Dhabi", "priority": 2 },
+    { "id": "sharjah", "name": "Sharjah", "country": "AE", "region": "Sharjah", "priority": 2 },
+    { "id": "ajman", "name": "Ajman", "country": "AE", "region": "Ajman", "priority": 3 },
+    { "id": "riyadh", "name": "Riyadh", "country": "SA", "region": "Riyadh Province", "priority": 1 },
+    { "id": "jeddah", "name": "Jeddah", "country": "SA", "region": "Makkah Province", "priority": 2 },
+    { "id": "dammam", "name": "Dammam", "country": "SA", "region": "Eastern Province", "priority": 3 },
+    { "id": "london", "name": "London", "country": "GB", "region": "England", "priority": 1 },
+    { "id": "bradford", "name": "Bradford", "country": "GB", "region": "England", "priority": 1 },
+    { "id": "birmingham", "name": "Birmingham", "country": "GB", "region": "England", "priority": 2 },
+    { "id": "manchester", "name": "Manchester", "country": "GB", "region": "England", "priority": 2 },
+    { "id": "glasgow", "name": "Glasgow", "country": "GB", "region": "Scotland", "priority": 3 },
+    { "id": "newyork", "name": "New York", "country": "US", "region": "New York", "priority": 1, "timezone": "America/New_York" },
+    { "id": "houston", "name": "Houston", "country": "US", "region": "Texas", "priority": 1, "timezone": "America/Chicago" },
+    { "id": "chicago", "name": "Chicago", "country": "US", "region": "Illinois", "priority": 2, "timezone": "America/Chicago" },
+    { "id": "dallas", "name": "Dallas", "country": "US", "region": "Texas", "priority": 2, "timezone": "America/Chicago" },
+    { "id": "toronto", "name": "Toronto", "country": "CA", "region": "Ontario", "priority": 1 },
+    { "id": "vancouver", "name": "Vancouver", "country": "CA", "region": "British Columbia", "priority": 3, "timezone": "America/Vancouver" }
+  ]
+}

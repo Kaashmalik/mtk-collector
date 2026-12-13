@@ -1,0 +1,159 @@
+[
+  {
+    "id": "health",
+    "label": "Health & Pharmacy",
+    "category": "Pharmacy / Clinic / Medical",
+    "product": "MTK Meds",
+    "product_url": "https://meds.mtkcodex.tech",
+    "weight": 95,
+    "tags": [
+      { "key": "amenity", "values": ["pharmacy", "clinic", "doctors", "dentist"] },
+      { "key": "shop", "values": ["chemist", "medical_supply"] },
+      { "key": "healthcare", "values": ["pharmacy", "doctor", "dentist", "clinic"] }
+    ],
+    "pitch": "MTK Meds pharmacy OS: counter POS, batch & expiry (FEFO) inventory, supplier credit, owner dashboard — offline-capable, from $19/month. Demo: demo.meds.mtkcodex.tech"
+  },
+  {
+    "id": "agriculture",
+    "label": "Agriculture & Dairy",
+    "category": "Dairy / Farm Supply",
+    "product": "MTK Dairy",
+    "product_url": "https://www.mtkcodex.tech/products/mtk-dairy",
+    "weight": 85,
+    "tags": [
+      { "key": "shop", "values": ["dairy", "farm", "agrarian"] },
+      { "key": "craft", "values": ["agricultural_enginery"] }
+    ],
+    "pitch": "MTK Dairy: herd, milk production, cattle health, breeding cycles and farm financials in one workspace — mtkcodex.tech/products/mtk-dairy"
+  },
+  {
+    "id": "education",
+    "label": "Education",
+    "category": "School / College / Academy",
+    "product": "MTK Edu",
+    "product_url": "https://www.mtkcodex.tech/products/mtk-edu",
+    "weight": 80,
+    "tags": [
+      { "key": "amenity", "values": ["school", "college", "kindergarten", "driving_school", "language_school", "music_school", "prep_school"] },
+      { "key": "office", "values": ["educational_institution"] }
+    ],
+    "pitch": "MTK Edu learning platform + school management: admissions CRM, fee reminders on WhatsApp, parent portal. Custom education builds from a fixed quote."
+  },
+  {
+    "id": "commerce",
+    "label": "E-commerce & Retail Chat",
+    "category": "Retail (WhatsApp-sellable)",
+    "product": "MTK Tijarat",
+    "product_url": "https://www.mtkcodex.tech/products/mtk-tijarat",
+    "weight": 80,
+    "tags": [
+      { "key": "shop", "values": ["cosmetics", "gift", "jewellery", "jewelry", "toys", "bakery", "deli", "greengrocer", "convenience", "general"] }
+    ],
+    "pitch": "MTK Tijarat: WhatsApp-first AI agent that answers from your catalogue, captures orders, confirms cash-on-delivery and books couriers — one shared inbox, from $19/month."
+  },
+  {
+    "id": "food",
+    "label": "Food & Restaurant",
+    "category": "Restaurant / Cafe / Fast Food",
+    "product": "MTK Tijarat",
+    "product_url": "https://www.mtkcodex.tech/products/mtk-tijarat",
+    "weight": 60,
+    "tags": [
+      { "key": "amenity", "values": ["restaurant", "cafe", "fast_food", "ice_cream"] },
+      { "key": "shop", "values": ["confectionery", "pastry"] }
+    ],
+    "pitch": "WhatsApp AI ordering for your kitchen + custom delivery tracking. We also build full ordering platforms with rider management."
+  },
+  {
+    "id": "fashion",
+    "label": "Fashion & Tailoring",
+    "category": "Clothes / Fabric / Tailor",
+    "product": "LaraibCreative + Laraib Tailoring",
+    "product_url": "https://www.mtkcodex.tech/products/laraibcreative",
+    "weight": 70,
+    "tags": [
+      { "key": "shop", "values": ["clothes", "fabric", "wedding", "bags", "shoes"] },
+      { "key": "craft", "values": ["tailor", "dressmaker"] }
+    ],
+    "pitch": "Custom e-commerce with order tracking and measurements per order — like LaraibCreative — plus doorstep pickup workflows like Laraib Creative Tailoring."
+  },
+  {
+    "id": "retail_finance",
+    "label": "Electronics & Big-Ticket Retail",
+    "category": "Electronics / Mobiles / Furniture",
+    "product": "InstalEase",
+    "product_url": "https://www.mtkcodex.tech/products/instalease",
+    "weight": 75,
+    "tags": [
+      { "key": "shop", "values": ["electronics", "mobile_phone", "computer", "furniture", "electrical", "video_games", "motorcycle"] }
+    ],
+    "pitch": "InstalEase: run every installment, contract and payment from one dashboard — the fintech cloud your store runs on. mtkcodex.tech/products/instalease"
+  },
+  {
+    "id": "security",
+    "label": "Security & IoT",
+    "category": "Security Company",
+    "product": "MTK AlertPro",
+    "product_url": "https://www.mtkcodex.tech/products/mtk-alert-pro",
+    "weight": 75,
+    "tags": [
+      { "key": "office", "values": ["security"] },
+      { "key": "shop", "values": ["security"] },
+      { "key": "craft", "values": ["locksmith", "security"] }
+    ],
+    "pitch": "MTK AlertPro: alerting, monitoring dashboards and IoT/camera integration. We also build AI attendance and intrusion-alert systems — mtkcodex.tech/products/mtk-alert-pro"
+  },
+  {
+    "id": "sports",
+    "label": "Sports & Fitness",
+    "category": "Gym / Sports Centre / Academy",
+    "product": "Shakir Super League",
+    "product_url": "https://www.mtkcodex.tech/products/shakir-super-league",
+    "weight": 65,
+    "tags": [
+      { "key": "leisure", "values": ["sports_centre", "fitness_centre", "stadium", "pitch", "track"] },
+      { "key": "shop", "values": ["sports"] }
+    ],
+    "pitch": "Run tournaments with live ball-by-ball scoring and points tables — Shakir Super League engine. Custom booking apps for gyms & academies from a fixed quote."
+  },
+  {
+    "id": "procurement",
+    "label": "Procurement & Wholesale",
+    "category": "Wholesale / Logistics",
+    "product": "MTK Procurely",
+    "product_url": "https://www.mtkcodex.tech/products/mtk-procurely",
+    "weight": 70,
+    "tags": [
+      { "key": "shop", "values": ["wholesale"] },
+      { "key": "office", "values": ["logistics", "shipping"] }
+    ],
+    "pitch": "MTK Procurely: procurement & supply-chain platform — vendor management, orders, approvals and spend analytics. mtkcodex.tech/products/mtk-procurely"
+  },
+  {
+    "id": "media",
+    "label": "Media & Advertising",
+    "category": "Ad Agency / Photo / Print",
+    "product": "MTK Radar AI",
+    "product_url": "https://www.mtkcodex.tech/products/mtk-radar",
+    "weight": 65,
+    "tags": [
+      { "key": "office", "values": ["advertising_agency", "graphic_design"] },
+      { "key": "shop", "values": ["photo", "copyshop"] },
+      { "key": "craft", "values": ["photographer", "printer"] }
+    ],
+    "pitch": "MTK Radar AI: content automation — discover, verify, script and schedule multi-platform publishing. Custom AI workflows for your studio."
+  },
+  {
+    "id": "realestate",
+    "label": "Real Estate & Property",
+    "category": "Estate Agent / Property",
+    "product": "Custom Development",
+    "product_url": "https://www.mtkcodex.tech/services/custom-development",
+    "weight": 55,
+    "tags": [
+      { "key": "office", "values": ["estate_agent"] },
+      { "key": "shop", "values": ["estate_agent"] }
+    ],
+    "pitch": "Property portal, listings CRM and WhatsApp lead automation built for your agency — you own the source code. mtkcodex.tech/services/crm"
+  }
+]
