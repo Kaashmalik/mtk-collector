@@ -108,6 +108,20 @@
       });
       return false;
     }
+    // One organic-search extraction step (plan §3.3), same discipline as FEED_STEP:
+    // the service worker owns the timing; the tab only parses what is currently
+    // rendered. Ads, prohibited hosts, login-only and unsafe destinations are
+    // reported with reasons, never silently dropped.
+    if (message?.type === 'SEARCH_STEP') {
+      if (detectBlock()) { sendResponse({ blocked: true, kind: challengeSignal().kind }); return false; }
+      try {
+        const parsed = MTK.parseSearchPage(document, { url: location.href, query: message.query || {} });
+        sendResponse({ ...parsed, blocked: false, no_results: Boolean(parsed.no_results) });
+      } catch (error) {
+        sendResponse({ blocked: false, organic: [], dropped: {}, no_results: false, next_start: null, drift: ['parse_error'] });
+      }
+      return false;
+    }
     // Nudges the feed one screenful further and reports what Maps did with it. Sent
     // only after the step's records are saved, so card indexes from FEED_STEP stay
     // valid for panel reads in between.

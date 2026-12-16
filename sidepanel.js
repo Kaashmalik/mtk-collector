@@ -73,6 +73,11 @@ async function refresh() {
   const websiteEnabled = state.settings?.websiteEnrichment === true && await chrome.permissions.contains({ origins: ['https://*/*'] });
   document.getElementById('website-status').textContent = websiteEnabled ? 'On' : 'Off';
   document.getElementById('enable-websites').textContent = websiteEnabled ? 'Disable website enrichment' : 'Enable website enrichment';
+  const searchSourceEnabled = state.settings?.sources?.googleSearch === true;
+  document.getElementById('source-google-search').checked = searchSourceEnabled;
+  document.getElementById('sources-status').textContent = searchSourceEnabled
+    ? 'Organic search enabled: search jobs run review-first; staged rows never sync automatically.'
+    : 'Organic search off: search jobs are refused until you enable them here.';
   const hours = state.settings?.activeHours || { enabled: false, start: '09:00', end: '21:00' };
   document.getElementById('active-hours-enabled').checked = hours.enabled === true;
   document.getElementById('active-start').value = hours.start || '09:00';
@@ -327,6 +332,15 @@ document.getElementById('enable-websites').addEventListener('click', async () =>
   document.getElementById('website-status').textContent = !currentlyEnabled && granted ? 'On' : 'Off';
   await refresh();
 });
+async function saveSources() {
+  const stored = await chrome.storage.local.get(['settings']);
+  const sources = { ...(stored.settings?.sources || {}), googleSearch: document.getElementById('source-google-search').checked };
+  await chrome.storage.local.set({ settings: { ...(stored.settings || {}), sources } });
+  document.getElementById('sources-status').textContent = sources.googleSearch
+    ? 'Organic search enabled: search jobs run review-first; staged rows never sync automatically.'
+    : 'Organic search off: queued search jobs stay parked until you enable them again.';
+}
+document.getElementById('source-google-search').addEventListener('change', () => void saveSources());
 async function saveActiveHours() {
   const stored = await chrome.storage.local.get(['settings']);
   const activeHours = {

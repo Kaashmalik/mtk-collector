@@ -553,18 +553,33 @@ if (typeof importScripts === 'function') importScripts(
     }
     return { ok: true, sent, failed, rejected, receipts_mode: receiptsMode };
   }
+  function organicSearchUrl(job) {
+    // Web-results-only surface (udm=14): plain organic links, no Maps unit mixing.
+    // The persisted Next cursor (`next_start`) is the only paging truth, so a
+    // restarted job reopens exactly where it left off (plan §3.3 verified paging).
+    const query = `${job.keyword} in ${job.city}`;
+    const base = `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=en&gl=${encodeURIComponent(job.cc || '')}&udm=14`;
+    const start = Number(job.next_start || 0);
+    return start > 0 ? `${base}&start=${start}` : base;
+  }
   function searchUrl(job) {
+    if (String(job.source || '') === 'google_search') return organicSearchUrl(job);
     // The real Maps search surface (Eclair's verified URL): all results live in a
     // div[role="feed"] that the content script scrolls. The old udm=local search page
     // paginated with a "Next" button that surface no longer offers.
     const query = `${job.keyword} in ${job.city}`;
     return `https://www.google.com/maps/search/${encodeURIComponent(query)}?hl=en&gl=${encodeURIComponent(job.cc || '')}`;
   }
+  function searchSourceEnabled(settings) { return settings?.sources?.googleSearch === true; }
   async function start(jobs = []) {
     await bootReady;
     await control(async () => {
+    const local = await chromeApi.storage.local.get(['settings']);
     const existing = new Set((await MTK.Store.getAll('jobs')).map((job) => job.job_key));
     for (const job of jobs) {
+      // The organic-search kill switch applies at queue time too: a START carrying
+      // search jobs while the source is off queues nothing for that lane.
+      if (String(job.source || '') === 'google_search' && !searchSourceEnabled(local.settings)) continue;
       const jobKey = job.job_key || MTK.jobKey(job);
       if (!existing.has(jobKey)) await MTK.Store.saveJob({ ...job, job_key: jobKey, status: 'queued', target: job.target || 60, collected: 0, page: 1, attempts: 0 });
     }
@@ -949,6 +964,155 @@ if (typeof importScripts === 'function') importScripts(
     scheduleDrive(0);
   }
 
+  // --- Organic search collection (plan §3.3) -------------------------------------------
+  // Page-at-a-time through the verified Next cursor. Results are STAGED for review:
+  // snippet evidence only, never a confirmed phone, never auto-sent to the CRM.
+  const SEARCH_NOT_READY_LIMIT = Number(globalThis.MTK_SEARCH_READY_TRIES ?? 6);
+
+  async function scanJob(tabId, job, fence) {
+    if (String(job.source || '') === 'google_search') return collectSearch(tabId, job, fence);
+    return collectFeed(tabId, job, fence);
+  }
+
+  // Stages organic results (plan §3.3): a snippet is a lower-confidence observation,
+  // so every row waits for human review and a snippet phone is kept as labeled
+  // evidence — never parsed into the business's phone.
+  async function saveSearchRecords(job, organicRecords, settings, collectedStart, fence) {
+    const savedRecords = [];
+    let added = 0;
+    let collected = collectedStart;
+    for (const raw of organicRecords || []) {
+      if (!(await mayAct(fence.tabId, fence))) return { records: savedRecords, added, collected, fenced: true };
+      if (!raw?.title || !raw?.url) continue;
+      const now = new Date().toISOString();
+      const record = {
+        name: raw.title,
+        website: raw.url,
+        source_kind: 'google_search',
+        snippet: raw.snippet || '',
+        city: job.city,
+        region: job.region || '',
+        country_code: job.cc,
+        collected_from_country: settings.collectedFromCountry || '',
+        last_seen: now,
+        freshness: 'unverified',
+        needs_review: true,
+        confidence: 0.35
+      };
+      if (raw.snippet_phone) record.snippet_phone = String(raw.snippet_phone).slice(0, 40);
+      // The snippet (and any phone-shaped number in it) travels as provenance, so
+      // the reviewer sees exactly what the search page said and nothing invented.
+      record.field_sources = { snippet: { v: raw.snippet || '', src: 'google_search_snippet', at: now, conf: 0.4 } };
+      const duplicate = await MTK.Store.findDuplicate(record);
+      if (duplicate) record.lead_key = duplicate.lead_key;
+      else record.lead_key = await MTK.leadKey(record);
+      const saved = await commitLead(record, fence, true);
+      if (!saved) return { records: savedRecords, added, collected, fenced: true };
+      collected = saved.collected;
+      if (saved.capReached) return { records: savedRecords, added, collected, capReached: true };
+      if (saved.targetReached) break;
+      savedRecords.push(saved.lead);
+      if (saved.added) added += 1;
+      if (saved.stats.daily.leads >= MTK.GUARD_DEFAULTS.dailyLeadCap) return { records: savedRecords, added, collected, capReached: true };
+    }
+    return { records: savedRecords, added, collected };
+  }
+
+  async function finishSearchJob(tabId, job, collected, pages, reason, fence, status = 'done') {
+    if (!(await stillCurrent(fence))) return;
+    const done = await MTK.Store.finishJobIfOwner(fence, { status, finish_reason: reason, search_pages: pages,
+      lease_owner: '', lease_expires_at: 0, active_tab_id: null, next_action_at: 0,
+      last_error: status === 'partial' ? reason : '' });
+    if (!done) return;
+    await publishStats();
+    await releaseWorker(tabId, fence, true);
+    await event('job_done', { job_key: job.job_key, collected, reason, source: 'google_search' });
+    scheduleDrive(0);
+  }
+
+  async function collectSearch(tabId, job, fence) {
+    let settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
+    const startedCollected = Number(job.collected || 0);
+    let collected = startedCollected;
+    let pages = Number(job.search_pages || 0);
+    let currentStart = Number(job.next_start || 0) || null;
+    let notReadyTries = 0;
+    while (true) {
+      if (!(await mayAct(tabId, fence))) return;
+      settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
+      if (!(await updateOwned(fence, { heartbeat_at: Date.now(), lease_expires_at: Date.now() + 120_000 }))) return;
+      if (!(await mayAct(tabId, fence))) return;
+      // The kill switch is re-checked live: switching the source off mid-run parks
+      // the job at the next page boundary instead of continuing to search.
+      if (!searchSourceEnabled(settings)) {
+        if (!(await updateOwned(fence, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null,
+          next_start: currentStart || 0, last_error: 'search_source_disabled' }))) return;
+        await releaseWorker(tabId, fence, true);
+        await event('search_source_disabled', { job_key: job.job_key });
+        return;
+      }
+      let response = null;
+      try {
+        response = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'SEARCH_STEP', query: { keyword: job.keyword, city: job.city, cc: job.cc, page: pages + 1, start: currentStart } }));
+      } catch (_) { response = null; }
+      if (!(await stillCurrent(fence))) return;
+      if (response?.blocked) {
+        const local = await chromeApi.storage.local.get(['guard']);
+        await blockDetected(tabId, job, local.guard || {}, { kind: response.kind || 'captcha', fence });
+        return;
+      }
+      // A page that is still rendering is never a parse failure — bounded retries,
+      // and only then a diagnostic pause (never a fake "no results").
+      if (!response || (!Array.isArray(response.organic) && !response.no_results)) {
+        notReadyTries += 1;
+        if (notReadyTries >= SEARCH_NOT_READY_LIMIT) {
+          if (!(await updateOwned(fence, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, last_error: 'search_not_ready' }))) return;
+          await releaseWorker(tabId, fence);
+          await event('parser_drift', { job_key: job.job_key, reason: 'search_not_ready' });
+          return;
+        }
+        await abortableSleep(Number(globalThis.MTK_FEED_RETRY_MS ?? 2500), 400, fence);
+        continue;
+      }
+      notReadyTries = 0;
+      if (Array.isArray(response.drift) && response.drift.length) await event('search_drift', { job_key: job.job_key, signals: response.drift.slice(0, 10).join('|') });
+      const saved = await saveSearchRecords(job, response.organic || [], settings, collected, fence);
+      collected = saved.collected;
+      if (saved.fenced) return;
+      if (saved.capReached) {
+        await event('daily_cap', { cap: MTK.GUARD_DEFAULTS.dailyLeadCap, in_run: true });
+        await stop('daily_cap', fence);
+        return;
+      }
+      const target = Number(job.target || 60);
+      if (collected >= target) {
+        await finishSearchJob(tabId, job, collected, pages, 'search_target_reached', fence, 'partial');
+        return;
+      }
+      const nextStart = response.no_results ? null
+        : (Number(response.next_start) > 0 ? Number(response.next_start) : null);
+      if (nextStart == null || nextStart === currentStart) {
+        await finishSearchJob(tabId, job, collected, pages, response.no_results && collected === startedCollected ? 'search_no_results' : 'search_end_of_results', fence);
+        return;
+      }
+      currentStart = nextStart;
+      pages += 1;
+      // Persist the verified cursor before navigating so a crash between pages
+      // resumes honestly instead of re-collecting or skipping results.
+      if (!(await updateOwned(fence, { next_start: currentStart, search_pages: pages, next_action_at: 0 }))) return;
+      if (!(await stillCurrent(fence))) return;
+      await abortableSleep(typeof MTK.randomGap === 'function' ? MTK.randomGap() : 5000, 400, fence);
+      if (!(await mayAct(tabId, fence))) return;
+      await chromeApi.tabs.update(tabId, { url: organicSearchUrl({ ...job, next_start: currentStart }), active: false });
+      if (!(await stillCurrent(fence))) return;
+      // The scan ends here on purpose: the next page's content script reports
+      // PAGE_READY and scanTab resumes from the persisted cursor; the periodic
+      // drive alarm is the restart-safe fallback if that signal is lost.
+      scheduleDrive(Number(globalThis.MTK_SEARCH_RESUME_MS ?? 30_000));
+      return;
+    }
+  }
+
   async function collectFeed(tabId, job, fence) {
     const tabUrl = (await withTabRetry(() => chromeApi.tabs.get(tabId))).url || '';
     let settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
@@ -1122,14 +1286,17 @@ if (typeof importScripts === 'function') importScripts(
         ? { ...worker, owner, runId, scanning: true, scanOwner: ownerPrefix, scanStartedAt: Date.now() } : worker));
       // The whole feed scan runs inside collectFeed: extract → save → panels → scroll,
       // one service-worker-driven iteration at a time (Eclair's MAPS_STEP discipline).
-      await collectFeed(tabId, attached, fence);
+      // Source routing: every adapter rides the same durable engine — one scheduler,
+      // one lease/fence discipline, one shared Google guard. A new source is a scan
+      // flavor, never a second loop with its own rules.
+      await scanJob(tabId, attached, fence);
     } catch (error) {
       if (!fence || !(await stillCurrent(fence))) return;
       try {
         if (!(await mayAct(tabId, fence))) return;
-        await chromeApi.scripting.executeScript({ target: { tabId }, files: ['shared.js', 'lib/normalize.js', 'lib/selectors.js', 'lib/parse-card.js', 'lib/guard.js', 'lib/parse-panel.js', 'content.js'] });
+        await chromeApi.scripting.executeScript({ target: { tabId }, files: ['shared.js', 'lib/normalize.js', 'lib/selectors.js', 'lib/parse-card.js', 'lib/guard.js', 'lib/compliance.js', 'lib/parse-search.js', 'lib/parse-panel.js', 'content.js'] });
         if (!(await stillCurrent(fence))) return;
-        await collectFeed(tabId, await getJob(job.job_key), fence);
+        await scanJob(tabId, await getJob(job.job_key), fence);
       } catch (retryError) {
         if (!(await updateOwned(fence, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: retryError.message }))) return;
         await releaseWorker(tabId, fence, true);
@@ -1232,7 +1399,10 @@ if (typeof importScripts === 'function') importScripts(
       const latest = await chromeApi.storage.local.get(['run', 'running', 'workers']);
       if (!latest.running || latest.run?.id !== runId || (latest.workers || []).length >= MTK.GUARD_DEFAULTS.maxTabs) break;
       const owner = `${ownerPrefix}-${++ownerSequence}`;
-      const job = await MTK.Store.claimNextJob(owner, Date.now(), runId);
+      // A disabled source lane is parked untouched (status stays queued, no attempt
+      // burned, no tab opened); it resumes the moment the source is enabled again.
+      const job = await MTK.Store.claimNextJob(owner, Date.now(), runId,
+        searchSourceEnabled(settingsLocal.settings) ? {} : { parkIf: (entry) => String(entry.source || '') === 'google_search', parkReason: 'search_source_disabled' });
       if (!job) break;
       let tab;
       try {
@@ -1280,7 +1450,7 @@ if (typeof importScripts === 'function') importScripts(
           chromeApi.storage.local.get(['challengeLog']).then((local) => local.challengeLog || []),
           typeof MTK.Store.countOutbox === 'function' ? MTK.Store.countOutbox() : { pending: 0, sent: 0, failed: 0, auth_error: 0 }
         ]);
-        return sendResponse({ ok: true, ...stored, counts: { leads: leadCount, jobs: jobs.length, queued: jobs.filter((job) => job.status === 'queued').length, phones: phoneCount, websites: websiteCount, emails: emailCount }, outbox, jobs: jobs.slice(0, 100).map(({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error }) => ({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error })), challenge: stored.guard?.challenge || null, challengeLog: challengeLog.slice(-30), events });
+        return sendResponse({ ok: true, ...stored, counts: { leads: leadCount, jobs: jobs.length, queued: jobs.filter((job) => job.status === 'queued').length, phones: phoneCount, websites: websiteCount, emails: emailCount }, outbox, jobs: jobs.slice(0, 100).map(({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error, source }) => ({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error, source: source || '' })), challenge: stored.guard?.challenge || null, challengeLog: challengeLog.slice(-30), events });
       }
       if (message.type === 'CANCEL_JOB') {
         await bootReady;
@@ -1327,16 +1497,21 @@ if (typeof importScripts === 'function') importScripts(
       }
       if (message.type === 'ADD_JOBS') {
         await bootReady;
+        const local = await chromeApi.storage.local.get(['settings']);
         const existing = new Set((await MTK.Store.getAll('jobs')).map((job) => job.job_key));
         let added = 0;
+        let skipped = 0;
         for (const job of message.jobs || []) {
+          // Organic search is opt-in (plan §14.4 kill switch): queue-time refusal is
+          // reported back, not silently ignored.
+          if (String(job.source || '') === 'google_search' && !searchSourceEnabled(local.settings)) { skipped += 1; continue; }
           const jobKey = job.job_key || MTK.jobKey(job);
           if (existing.has(jobKey)) continue;
           await MTK.Store.saveJob({ ...job, job_key: jobKey, status: 'queued', target: job.target || 60, collected: 0, page: 1, attempts: 0 });
           added += 1;
         }
-        await event('queue_added', { count: added });
-        return sendResponse({ ok: true });
+        await event('queue_added', { count: added, skipped });
+        return sendResponse({ ok: true, added, skipped });
       }
       if (message.type === 'START') return sendResponse(await start(message.jobs || []));
       if (message.type === 'STOP') return sendResponse(await stop());
@@ -1376,6 +1551,9 @@ if (typeof importScripts === 'function') importScripts(
         const rejectedKeys = new Set((await MTK.Store.getAll('outbox'))
           .filter((entry) => entry?.status === 'rejected').map((entry) => String(entry.lead_key || '')));
         const keys = leads
+          // Organic-search staging is review-first (plan §3.3): snippet-level rows —
+          // even contactable-looking ones — never hand off to the CRM in bulk.
+          .filter((lead) => !(lead.source_kind === 'google_search' && lead.needs_review))
           .filter((lead) => (lead.phone_e164 || lead.email) && !(typeof MTK.dncMatch === 'function' && MTK.dncMatch(lead, dnc)))
           .map((lead) => String(lead.lead_key || ''))
           .filter((key) => !rejectedKeys.has(key));

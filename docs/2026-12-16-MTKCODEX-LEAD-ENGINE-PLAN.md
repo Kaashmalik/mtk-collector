@@ -783,7 +783,7 @@ Warnings: parser drift, feed timeout, growing enrichment queue, oldest pending a
 - [ ] Approve catalog, keyword packs, source scope and UI terminology. *(Validated catalog snapshot, reviewed audience packs, deterministic bounded suggestions and the sidepanel suggestion flow implemented with Node regressions, see §15.5; final terminology/claims sign-off remains an owner approval.)*
 - [ ] Preserve structured evidence and client/partner purpose through CRM. *(Extension-side fidelity implemented with Node regressions — versioned envelope, per-item receipts, rejection/review routing, honest counts, see §15.5; CRM-side persistence, promotion and board work remains pending in mtkcodex.)*
 - [ ] Add revision acknowledgements and protected updates. *(Extension-side receipt/revision protocol implemented with Node regressions, see §15.5: per-lead data revisions on the wire, only acknowledged revisions marked sent, stale-revision/protected-field rejections routed to review instead of retry, Retry-After cooldowns manual drains cannot bypass; CRM-side safe-update logic remains pending in mtkcodex.)*
-- [ ] Add organic Search only after parser/safety gates.
+- [ ] Add organic Search only after parser/safety gates. *(Implemented and covered by Node regressions, see §15.5: `lib/parse-search.js` separates organic results from ads/prohibited/login/unsafe/internal destinations with per-reason drop counts, `/url` unwrap and tracking-param canonicalization; verified Next-cursor paging persists `next_start`/`search_pages` and resumes at the saved cursor; search rides the same durable engine and shares the Google guard with Maps (a block on either lane parks both); rows stage review-first (`needs_review`, snippet evidence only, snippet phones never parsed, never auto-sent to the CRM) and the whole source is off until enabled in the sidepanel. Live Chrome validation of the parser against today's real result markup — and periodic re-validation — remains pending: the fixtures are hand-built, so selectors need the real-page drill before trusting live runs.)*
 - [ ] Add approved list imports and CRM referrals without prohibited scraping.
 - [ ] Prove dashboard scale/accessibility and correct exports.
 - [ ] Complete measured pilots and migration/rollback rehearsal.
@@ -966,6 +966,41 @@ payloads still never leaving the worker. `node --test`: **143 passed,
 CRM-side schema/migrations, receipt storage, safe updates, promotion and
 RawLeadsBoard display remain pending work in mtkcodex; nothing here modifies
 that repo.
+
+**16 December 2026 — extension-side Phase 6 (organic Search), local working-tree
+implementation.** A second source lane through the existing durable engine —
+one scheduler, one lease/fence discipline, one shared Google guard; a new source
+is a scan flavor, never a second loop with its own rules. `lib/parse-search.js`
+reads only the normal public results page (`udm=14`): every `div.g` result block
+is classified before it is recorded — `/aclk` ads, never-visit hosts (the shared
+compliance blocklist), login-only destinations, unsafe schemes and Google's own
+internal links are dropped with per-reason counts instead of silently shrinking
+the list; Google `/url?q=` redirect wrappers are unwrapped and tracking parameters
+stripped to a canonical business URL; a phone-shaped number in a snippet is kept
+as labeled evidence (`snippet_phone`), never parsed into the business's phone;
+the only paging truth is the parsed Next cursor (`#pnnext` → `start=`), and a page
+that cannot be understood reports drift rather than a fake "no results". The
+adapter (`collectSearch` in `background.js`) persists `next_start`/`search_pages`
+before navigating so a crash between pages resumes honestly, finishes with
+explicit reasons (`search_end_of_results`, `search_no_results`,
+`search_target_reached`), and re-checks the kill switch live so switching the
+source off mid-run parks the job at the next page boundary. Every staged row is
+`needs_review` with snippet provenance (`field_sources.snippet`), and bulk
+SYNC_ALL excludes them — search-staged rows reach the CRM only through a human's
+explicit per-lead action. The whole source is opt-in (plan §14.4): the sidepanel
+gains an "Optional sources" toggle, ADD_JOBS/START refuse search jobs while it is
+off, the scheduler parks queued search jobs untouched with a recorded
+`search_source_disabled` reason, and a search job's key (`search|keyword|city|cc`)
+never collides with the same query's Maps job. A block on the search lane arms the
+same guard ladder as Maps, so adapter switching can never evade a block, and
+starting again cannot sneak a Maps job past a block the search lane earned.
+`node --test`: **149 passed, 0 failed** (6 new tests in
+`tests/plan-phase6.test.js`). The test DOM shim also gained correct CSS
+existence semantics for bare `[attr]` selectors (previously it matched only
+empty-valued attributes, which hid real `[href]` behavior from every fixture
+test). The fixtures are hand-built, not captured pages: validating the selectors
+against today's live Google markup in real Chrome — and re-validating
+periodically — remains pending before any live run.
 
 
 

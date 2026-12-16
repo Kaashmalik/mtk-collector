@@ -53,6 +53,30 @@ The scan lock is process-local and acquired before any await;
 persisted `scanning` is diagnostic only. Stale flags are logged and recovered on
 restart.
 
+### Organic search lane (lead-engine Phase 6)
+
+A second source rides the same engine: one scheduler, one lease/fence discipline,
+one shared Google guard. `lib/parse-search.js` reads only the normal public
+web-results page and classifies every result before recording it — ads,
+never-visit hosts, login-only and unsafe destinations and Google's internal
+links are dropped with per-reason counts, never silently. Google `/url?q=`
+wrappers are unwrapped, tracking parameters stripped. Paging truth is the parsed
+Next cursor (`#pnnext` → `start=`), persisted on the job before navigating so a
+crash between pages resumes at the saved cursor, never by guessing a page number.
+A page that cannot be understood reports drift; it is never misreported as
+"no results". Search rows stage **review-first**: `needs_review`, snippet
+evidence only — a phone-shaped snippet number is kept as labeled evidence and is
+never parsed into the business's phone — and bulk hand-offs (SYNC_ALL) exclude
+them, so a search-staged row reaches the CRM only through a human's explicit
+per-lead action. The whole source is opt-in (sidepanel toggle, off by default):
+while off, queue-time adds are refused and already-queued search jobs are parked
+untouched with a recorded `search_source_disabled` reason; switching it off
+mid-run parks the job at the next page boundary. A block on the search lane arms
+the same ladder as Maps — adapter switching can never evade a block, and a
+restarted run cannot sneak a Maps job past a block the search lane earned. The
+test fixtures are hand-built: validate the selectors against live Google markup
+in real Chrome before trusting live collection, and re-validate periodically.
+
 ### Run fencing and durable counters (lead-engine Phase 2)
 
 Every Start creates a run generation (`run.id`); every lease carries a

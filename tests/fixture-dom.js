@@ -87,7 +87,10 @@ function parseCompound(compound) {
     else {
       const attrMatch = value.match(/^\[\s*([-\w]+)\s*(?:(\^|\*)?=\s*(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\s*\]$/);
       if (!attrMatch) return null;
-      conditions.push({ kind: 'attr', name: attrMatch[1].toLowerCase(), op: attrMatch[2] || '=', value: (attrMatch[3] ?? attrMatch[4] ?? attrMatch[5] ?? '') });
+      // A bare [attr] is an existence check (CSS semantics); an explicit =, ^= or *=
+      // comparison carries the operator and the value.
+      const bare = !value.includes('=');
+      conditions.push({ kind: 'attr', name: attrMatch[1].toLowerCase(), op: bare ? undefined : (attrMatch[2] || '='), value: (attrMatch[3] ?? attrMatch[4] ?? attrMatch[5] ?? '') });
     }
   }
   return { tag, conditions };
@@ -101,6 +104,7 @@ function matchesCompound(node, parsed) {
     if (condition.kind === 'id') { if (node.attrs.id !== condition.value) return false; continue; }
     const actual = node.attrs[condition.name];
     if (actual === undefined) return false;
+    if (!condition.op) continue; // bare [attr]: existence is the whole condition
     if (condition.op === '=') { if (actual !== condition.value) return false; }
     else if (condition.op === '*') { if (!actual.includes(condition.value)) return false; }
     else if (condition.op === '^') { if (!actual.startsWith(condition.value)) return false; }

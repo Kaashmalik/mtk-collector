@@ -1,0 +1,43 @@
+<!doctype html>
+<!--
+  Synthetic Google web-search results slice for tests/plan-phase6.test.js.
+  Models the organic-result shapes the parser must handle: h3-in-anchor organic
+  links, Google /url?q= redirect wrappers, /aclk ad destinations, never-visit
+  social destinations, login-only links, unsafe schemes, internal search links,
+  snippet text with a phone-shaped number and Unicode/local terms, and #pnnext
+  pagination. This is a hand-built fixture, not a captured page: run the
+  real-page validation drill in Chrome before trusting these selectors live.
+-->
+<html>
+<body>
+<div id="search">
+  <div class="g">
+    <a href="https://alnoorpharmacy.example/contact"><h3>Al Noor Pharmacy — Lahore</h3></a>
+    <div class="VwiC3b">Family pharmacy in Lahore. Call 0300 1234567 for prescription refills.</div>
+  </div>
+  <div class="g">
+    <a href="https://www.google.com/aclk?sa=l&amp;adurl=https%3A%2F%2Fbuy-medicine.example%2F"><h3>Buy Medicine Online — Free Delivery</h3></a>
+    <div class="VwiC3b">Sponsored result with a tracking redirect.</div>
+  </div>
+  <div class="g">
+    <a href="/url?q=https%3A%2F%2Fcafe-urs.example%2F%3Futm_source%3Dgoogle&amp;sa=U&amp;ved=0ahUKEwi"><h3>Café Ürş — organic café in Lahore</h3></a>
+    <div class="VwiC3b">کافی شاپ — fresh bakes and locally roasted beans every morning.</div>
+  </div>
+  <div class="g">
+    <a href="https://www.facebook.com/lahore.salon"><h3>Salon Lahore on Facebook</h3></a>
+    <div class="VwiC3b">A social profile the collector must never visit or collect.</div>
+  </div>
+  <div class="g">
+    <a href="https://portal.example/signin?next=/home"><h3>Member Portal — Sign in</h3></a>
+    <div class="VwiC3b">Login-only destination.</div>
+  </div>
+  <div class="g">
+    <a href="javascript:void(0)"><h3>Unsafe scheme link</h3></a>
+  </div>
+  <div class="g">
+    <a href="https://www.google.com/search?q=pharmacy+in+lahore&amp;num=20"><h3>More results for pharmacy</h3></a>
+  </div>
+</div>
+<a id="pnnext" href="/search?q=pharmacy+in+lahore&amp;ei=x&amp;start=10&amp;sa=N">Next</a>
+</body>
+</html>

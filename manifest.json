@@ -51,7 +51,7 @@
         "https://www.google.com/maps*",
         "https://google.com/maps*"
       ],
-      "js": ["shared.js", "lib/normalize.js", "lib/selectors.js", "lib/parse-card.js", "lib/guard.js", "lib/parse-panel.js", "content.js"],
+      "js": ["shared.js", "lib/normalize.js", "lib/selectors.js", "lib/parse-card.js", "lib/guard.js", "lib/compliance.js", "lib/parse-search.js", "lib/parse-panel.js", "content.js"],
       "run_at": "document_idle"
     }
   ]
