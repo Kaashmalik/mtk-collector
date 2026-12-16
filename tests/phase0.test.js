@@ -18,6 +18,14 @@ test('MV3 manifest has local-only required permissions and shell entrypoints', (
   assert.ok(!JSON.stringify(manifest).match(/zyte|openai|facebook\.com|instagram\.com|linkedin\.com/i));
   assert.ok(manifest.icons && manifest.icons['128'] === 'icons/icon128.png');
   assert.equal(manifest.minimum_chrome_version, '114');
+  // Dashboard shell: every referenced asset exists and the page script has no remote URLs.
+  for (const file of ['dashboard.html', 'dashboard.css', 'dashboard.js']) assert.ok(fs.existsSync(path.join(root, file)), `${file} must exist`);
+  const dashboardHtml = fs.readFileSync(path.join(root, 'dashboard.html'), 'utf8');
+  const dashboardScripts = [...dashboardHtml.matchAll(/<script src="([^"]+)"/g)].map((match) => match[1]);
+  assert.ok(dashboardScripts.length >= 3, 'dashboard loads its own logic and lib scripts');
+  for (const script of dashboardScripts) assert.ok(fs.existsSync(path.join(root, script)), `dashboard script ${script} must exist`);
+  assert.ok(!/https?:\/\//.test(dashboardHtml), 'no remote resources in the dashboard shell');
+  assert.ok(!/https?:\/\/(?!www\.w3\.org)/.test(fs.readFileSync(path.join(root, 'dashboard.js'), 'utf8').replace(/http:\/\/www\.w3\.org\/2000\/svg/g, '')), 'no remote calls from dashboard.js');
 });
 
 test('fake Chrome supports durable storage, alarm, and tab operations', async () => {

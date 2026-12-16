@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MTK Collector — Dashboard</title>
+  <link rel="stylesheet" href="dashboard.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <h1>MTK Collector</h1>
+      <p><span id="status" class="status">Loading…</span> · <span id="counts-line"></span></p>
+    </div>
+    <div class="actions">
+      <button id="refresh" type="button">Refresh</button>
+      <button id="copy-diagnostics" type="button">Copy diagnostics</button>
+      <button id="theme" type="button">Theme</button>
+    </div>
+  </header>
+
+  <section id="tiles" class="tiles" aria-label="Health overview"></section>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="leads" type="button" role="tab">Leads</button>
+    <button class="tab" data-tab="activity" type="button" role="tab">Activity</button>
+  </nav>
+
+  <main id="view-leads" class="view">
+    <section class="charts" aria-label="Charts">
+      <div class="chart-card"><h3>Leads per day (14d)</h3><div id="chart-leads-day" class="chart"></div></div>
+      <div class="chart-card"><h3>Score tiers</h3><div id="chart-tiers" class="chart"></div></div>
+      <div class="chart-card"><h3>Top categories</h3><div id="chart-industries" class="chart"></div></div>
+    </section>
+    <section class="filters" aria-label="Filters">
+      <label>Search <input id="f-search" type="search" placeholder="name, phone, address, category…"></label>
+      <label>Country <select id="f-country"><option value="">All</option></select></label>
+      <label>City <select id="f-city"><option value="">All</option></select></label>
+      <label>Tier <select id="f-tier"><option value="">All</option><option>A</option><option>B</option><option>C</option><option>—</option></select></label>
+      <label>Freshness <select id="f-freshness"><option value="">All</option><option value="fresh">Fresh</option><option value="recent">Recent</option><option value="unverified">Unverified</option></select></label>
+      <label>Category <select id="f-category"><option value="">All</option></select></label>
+      <label class="checkbox"><input id="f-phone" type="checkbox"> With phone</label>
+      <label class="checkbox"><input id="f-website" type="checkbox"> With website</label>
+      <label class="checkbox"><input id="f-dnc" type="checkbox" checked> Hide do-not-contact hits</label>
+    </section>
+    <section class="table-card">
+      <div class="table-actions">
+        <button id="export-all" type="button">Export all (gated)</button>
+        <button id="export-selected" type="button" disabled>Export selected</button>
+        <button id="copy-table" type="button">Copy table</button>
+        <span id="table-info" class="muted"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th class="check"><input id="check-all" type="checkbox" aria-label="Select all filtered"></th>
+              <th data-sort="name" class="sortable">Name</th>
+              <th data-sort="city" class="sortable">City</th>
+              <th>Category</th>
+              <th data-sort="lead_score" class="sortable">Score</th>
+              <th data-sort="lead_tier" class="sortable">Tier</th>
+              <th>Phone</th>
+              <th data-sort="review_count" class="sortable">Reviews</th>
+              <th data-sort="last_seen" class="sortable">Last seen</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <button id="page-prev" type="button">‹ Prev</button>
+        <span id="page-info" class="muted"></span>
+        <button id="page-next" type="button">Next ›</button>
+      </div>
+    </section>
+  </main>
+
+  <main id="view-activity" class="view" hidden>
+    <section>
+      <h2>Challenge log</h2>
+      <p class="muted">Block pages, human solves, and resumes — newest last.</p>
+      <div id="challenge-log" class="log"></div>
+    </section>
+    <section>
+      <h2>Event log</h2>
+      <label class="inline">Filter <select id="event-filter"></select></label>
+      <div id="event-list" class="log"></div>
+    </section>
+  </main>
+
+  <aside id="drawer" class="drawer" hidden>
+    <header class="drawer-head">
+      <h2 id="drawer-name">Lead</h2>
+      <div class="actions">
+        <button id="drawer-copy" type="button">Copy JSON</button>
+        <button id="drawer-close" type="button">Close</button>
+      </div>
+    </header>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <script src="lib/normalize.js"></script>
+  <script src="lib/export.js"></script>
+  <script src="dashboard.js"></script>
+</body>
+</html>

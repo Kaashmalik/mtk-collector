@@ -599,7 +599,28 @@ if (typeof importScripts === 'function') importScripts(
           typeof MTK.Store.tail === 'function' ? (await MTK.Store.tail('events', 50)).reverse() : (await MTK.Store.getAll('events')).slice(-50),
           chromeApi.storage.local.get(['challengeLog']).then((local) => local.challengeLog || [])
         ]);
-        return sendResponse({ ok: true, ...stored, counts: { leads: leadCount, jobs: jobs.length, queued: jobs.filter((job) => job.status === 'queued').length, phones: phoneCount, websites: websiteCount, emails: emailCount }, challenge: stored.guard?.challenge || null, challengeLog: challengeLog.slice(-30), events });
+        return sendResponse({ ok: true, ...stored, counts: { leads: leadCount, jobs: jobs.length, queued: jobs.filter((job) => job.status === 'queued').length, phones: phoneCount, websites: websiteCount, emails: emailCount }, jobs: jobs.slice(0, 100).map(({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error }) => ({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error })), challenge: stored.guard?.challenge || null, challengeLog: challengeLog.slice(-30), events });
+      }
+      if (message.type === 'CANCEL_JOB') {
+        if (!message.jobKey) return sendResponse({ ok: false, error: 'missing_job_key' });
+        const jobKey = String(message.jobKey);
+        const jobs = await MTK.Store.getAll('jobs');
+        const tabId = Number(jobs.find((entry) => entry.job_key === jobKey)?.active_tab_id || 0);
+        const updated = await MTK.Store.updateJob(jobKey, { status: 'cancelled', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: 'cancelled_by_user' });
+        if (tabId) {
+          await withTabRetry(() => chromeApi.tabs.remove(tabId)).catch(() => {});
+          const local = await chromeApi.storage.local.get(['workers']);
+          await chromeApi.storage.local.set({ workers: (local.workers || []).filter((worker) => worker.job_key !== jobKey) });
+        }
+        await event('job_cancelled', { job_key: jobKey });
+        return sendResponse({ ok: Boolean(updated) });
+      }
+      if (message.type === 'RETRY_JOB') {
+        if (!message.jobKey) return sendResponse({ ok: false, error: 'missing_job_key' });
+        const updated = await MTK.Store.updateJob(String(message.jobKey), { status: 'queued', attempts: 0, lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
+        await event('job_retried', { job_key: String(message.jobKey) });
+        if (updated) await drive();
+        return sendResponse({ ok: Boolean(updated) });
       }
       if (message.type === 'ADD_JOBS') {
         const existing = new Set((await MTK.Store.getAll('jobs')).map((job) => job.job_key));
@@ -627,6 +648,25 @@ if (typeof importScripts === 'function') importScripts(
         const filename = `mtk-collector/backup-${new Date().toISOString().slice(0, 10)}.json`;
         const result = await downloadFile(filename, 'application/json', JSON.stringify(backup));
         return sendResponse({ ok: Boolean(result?.ok), filename, leads: backup.leads.length, error: result?.error || '' });
+      }
+      if (message.type === 'LIST_LEADS') {
+        // Dashboard bulk load: one-shot snapshot the page filters/renders locally.
+        const [leads, local] = await Promise.all([MTK.Store.getAll('leads'), chromeApi.storage.local.get(['settings'])]);
+        return sendResponse({ ok: true, leads, doNotContact: local.settings?.doNotContact || [] });
+      }
+      if (message.type === 'DELETE_LEAD') {
+        if (!message.leadKey) return sendResponse({ ok: false, error: 'missing_lead_key' });
+        await MTK.Store.deleteLead(String(message.leadKey));
+        await event('lead_deleted', { lead_key: String(message.leadKey) });
+        return sendResponse({ ok: true });
+      }
+      if (message.type === 'EXPORT_CSV_SELECTED') {
+        const [leads, local, industries, scoring] = await Promise.all([MTK.Store.getAll('leads'), chromeApi.storage.local.get(['settings']), getConfig('config/industries.json', 'industries'), getConfig('config/scoring.json', 'scoring')]);
+        const keys = new Set((message.leadKeys || []).map(String));
+        const content = MTK.toCsv(leads, { doNotContact: local.settings?.doNotContact || [], industries, scoringConfig: scoring, selectedKeys: keys });
+        const filename = `mtk-collector/leads-selected-${new Date().toISOString().slice(0, 10)}.csv`;
+        const result = await downloadFile(filename, 'text/csv;charset=utf-8', content);
+        return sendResponse({ ok: Boolean(result?.ok), filename, rows: Math.max(0, content.trimEnd().split(/\r?\n/).length - 1), requested: keys.size, error: result?.error || '' });
       }
       if (message.type === 'RESTORE_BACKUP') return sendResponse(await restoreBackup(message.backup));
       if (message.type === 'RESUME_AFTER_HUMAN') return sendResponse(await resumeAfterHuman());

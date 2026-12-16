@@ -33,6 +33,7 @@ async function refresh() {
   const guard = state.guard || {};
   lastGuard = guard;
   document.getElementById('guard').textContent = guardText(guard);
+  renderJobs(state.jobs || []);
   const banner = document.getElementById('challenge-banner');
   const goButton = document.getElementById('go-to-block');
   const challenge = state.challenge;
@@ -60,10 +61,44 @@ function formatRemaining(until) {
   return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s` : `${seconds}s`;
 }
 function guardText(guard) {
-  if (guard.stopForDay) return 'Stopped for today after two block pages.';
-  if (guard.cooldownUntil > Date.now()) return `Cooling down — ${formatRemaining(guard.cooldownUntil)} left.`;
+  const blocks = Number(guard.blocksToday || 0) > 0 ? ` ${guard.blocksToday} block${guard.blocksToday > 1 ? 's' : ''} today.` : '';
+  if (guard.stopForDay) return `Stopped for today after two block pages.${blocks}`;
+  if (guard.cooldownUntil > Date.now()) return `Cooling down — ${formatRemaining(guard.cooldownUntil)} left.${blocks}`;
   if (guard.requiresHuman) return 'Resolve the open page yourself, then resume here.';
-  return '';
+  return blocks.trim();
+}
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+function renderJobs(jobs) {
+  const container = document.getElementById('jobs');
+  if (!jobs.length) { container.innerHTML = '<p class="muted">No jobs yet. Add one below.</p>'; return; }
+  container.replaceChildren(...jobs.map((job) => {
+    const card = document.createElement('div');
+    card.className = 'job';
+    const target = Math.max(1, Number(job.target || 60));
+    const pct = Math.min(100, Math.round((Number(job.collected || 0) / target) * 100));
+    card.innerHTML = `<div class="job-row"><strong>${escapeHtml(job.keyword)} × ${escapeHtml(job.city)}</strong><span class="chip">${escapeHtml(job.status)}</span></div>` +
+      `<div class="bar"><span style="width:${pct}%"></span></div>` +
+      `<p class="meta">${job.collected}/${target} leads · page ${job.page}${job.attempts ? ` · attempt ${job.attempts}` : ''}</p>` +
+      (job.last_error ? `<p class="error">${escapeHtml(job.last_error)}</p>` : '');
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    if (['queued', 'running', 'paused'].includes(job.status)) {
+      const cancel = document.createElement('button');
+      cancel.type = 'button';
+      cancel.textContent = 'Cancel';
+      cancel.addEventListener('click', async () => { await request('CANCEL_JOB', { jobKey: job.job_key }); await refresh(); });
+      actions.append(cancel);
+    }
+    if (['failed', 'cancelled'].includes(job.status)) {
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.textContent = 'Requeue';
+      retry.addEventListener('click', async () => { await request('RETRY_JOB', { jobKey: job.job_key }); await refresh(); });
+      actions.append(retry);
+    }
+    if (actions.childElementCount) card.append(actions);
+    return card;
+  }));
 }
 let lastGuard = null;
 // The cooldown line ticks every second without a full state refresh behind it.
@@ -73,16 +108,45 @@ setInterval(() => {
 
 (async () => {
   locations = await (await fetch(chrome.runtime.getURL('config/locations.json'))).json();
+  // Campaign presets: one button per industry, ordered by scoring weight. Clicking one
+  // prefills the keyword form (industries.json now carries an explicit search keyword).
+  const industries = await (await fetch(chrome.runtime.getURL('config/industries.json'))).json();
+  const presetsRow = document.getElementById('presets');
+  presetsRow.replaceChildren(...industries
+    .filter((industry) => industry.search)
+    .sort((a, b) => Number(b.weight || 0) - Number(a.weight || 0))
+    .map((industry) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'preset';
+      button.textContent = industry.label;
+      button.title = `${industry.label} → "${industry.search}" (${industry.product})`;
+      button.addEventListener('click', () => {
+        document.getElementById('keyword').value = industry.search;
+        document.getElementById('queue-status').textContent = `Preset filled: ${industry.label} — choose a city, then Add to queue.`;
+        citySelect.focus();
+      });
+      return button;
+    }));
+  const fromCountry = document.getElementById('from-country');
   for (const [code, country] of Object.entries(locations.countries)) {
     const option = document.createElement('option');
     option.value = code;
     option.textContent = `${country.name} (${code})`;
     countrySelect.append(option);
+    fromCountry.append(option.cloneNode(true));
   }
+  const stored = await chrome.storage.local.get(['settings']);
+  if (stored.settings?.collectedFromCountry) fromCountry.value = stored.settings.collectedFromCountry;
+  fromCountry.addEventListener('change', async () => {
+    const current = await chrome.storage.local.get(['settings']);
+    await chrome.storage.local.set({ settings: { ...(current.settings || {}), collectedFromCountry: fromCountry.value } });
+  });
   countrySelect.addEventListener('change', updateCities);
   updateCities();
   await refresh();
 })();
+document.getElementById('open-dashboard').addEventListener('click', () => { window.open(chrome.runtime.getURL('dashboard.html'), '_blank'); });
 
 document.getElementById('add-job').addEventListener('click', async () => {
   const keyword = document.getElementById('keyword').value.trim();

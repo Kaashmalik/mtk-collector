@@ -68,9 +68,17 @@ test('CSV header matches the CRM contract exactly and escapes values', () => {
   const expected = ['lead_id','icp','name','business_type','category','area','area_section','area_cluster','area_tier','address','city','region','country','lat','lon','phone','phone_e164','whatsapp_link','email','website','instagram_url','facebook_url','services','has_website','has_online_booking','booking_provider','uses_blusha','uses_competitor','description_short','review_quotes','google_rating','google_review_count','five_star_review_count','latest_review_date','review_activity','growth_score','growth_level','lead_score','lead_tier','priority','recommended_pitch','place_id','google_maps_url','source_link','first_seen','last_seen','enrichment_status','last_contacted','next_followup'];
   assert.deepEqual(JSON.parse(JSON.stringify(context.MTK.CSV_HEADERS)), expected);
   const csv = context.MTK.toCsv([sampleLead({ name: 'Al "Noor", Pharmacy', services: ['POS', 'Expiry'], email: 'hello@example.com' })], { industries, scoringConfig: scoring });
-  assert.deepEqual(csv.split('\r\n')[0].split(','), expected);
+  // UTF-8 BOM for Excel/Sheets, then a fully quoted header row.
+  assert.equal(csv.charCodeAt(0), 0xFEFF, 'CSV starts with a UTF-8 BOM');
+  const headerCells = csv.split('\r\n')[0].replace(/^\uFEFF/, '').split(',').map((cell) => cell.replace(/^"|"$/g, '').replace(/""/g, '"'));
+  assert.deepEqual(JSON.parse(JSON.stringify(headerCells)), expected);
   assert.match(csv, /"MTK Meds pharmacy OS: counter POS, batch & expiry/);
   assert.match(csv, /"Al ""Noor"", Pharmacy"/);
+  // Formula guard: = or @ cells get a leading apostrophe; + phones stay machine-readable.
+  const hostile = context.MTK.toCsv([sampleLead({ name: '=SUM(A1:A9)', description_short: '@import("evil")' })], { industries, scoringConfig: scoring });
+  assert.match(hostile, /"'=SUM\(A1:A9\)"/);
+  assert.match(hostile, /"'@import\(""evil""\)"/);
+  assert.match(hostile, /"\+923001234567"/, 'E.164 phone is quoted but never apostrophe-escaped');
 });
 
 test('offscreen downloads accept only collector filenames and use the fake Chrome download API', async () => {

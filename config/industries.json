@@ -1,6 +1,7 @@
 [
   {
     "id": "health",
+    "search": "pharmacy",
     "label": "Health & Pharmacy",
     "category": "Pharmacy / Clinic / Medical",
     "product": "MTK Meds",
@@ -15,6 +16,7 @@
   },
   {
     "id": "agriculture",
+    "search": "dairy",
     "label": "Agriculture & Dairy",
     "category": "Dairy / Farm Supply",
     "product": "MTK Dairy",
@@ -28,6 +30,7 @@
   },
   {
     "id": "education",
+    "search": "school",
     "label": "Education",
     "category": "School / College / Academy",
     "product": "MTK Edu",
@@ -41,6 +44,7 @@
   },
   {
     "id": "commerce",
+    "search": "cosmetics shop",
     "label": "E-commerce & Retail Chat",
     "category": "Retail (WhatsApp-sellable)",
     "product": "MTK Tijarat",
@@ -53,6 +57,7 @@
   },
   {
     "id": "food",
+    "search": "restaurant",
     "label": "Food & Restaurant",
     "category": "Restaurant / Cafe / Fast Food",
     "product": "MTK Tijarat",
@@ -66,6 +71,7 @@
   },
   {
     "id": "fashion",
+    "search": "tailor",
     "label": "Fashion & Tailoring",
     "category": "Clothes / Fabric / Tailor",
     "product": "LaraibCreative + Laraib Tailoring",
@@ -79,6 +85,7 @@
   },
   {
     "id": "retail_finance",
+    "search": "electronics store",
     "label": "Electronics & Big-Ticket Retail",
     "category": "Electronics / Mobiles / Furniture",
     "product": "InstalEase",
@@ -91,6 +98,7 @@
   },
   {
     "id": "security",
+    "search": "security company",
     "label": "Security & IoT",
     "category": "Security Company",
     "product": "MTK AlertPro",
@@ -105,6 +113,7 @@
   },
   {
     "id": "sports",
+    "search": "gym",
     "label": "Sports & Fitness",
     "category": "Gym / Sports Centre / Academy",
     "product": "Shakir Super League",
@@ -118,6 +127,7 @@
   },
   {
     "id": "procurement",
+    "search": "wholesale",
     "label": "Procurement & Wholesale",
     "category": "Wholesale / Logistics",
     "product": "MTK Procurely",
@@ -131,6 +141,7 @@
   },
   {
     "id": "media",
+    "search": "advertising agency",
     "label": "Media & Advertising",
     "category": "Ad Agency / Photo / Print",
     "product": "MTK Radar AI",
@@ -145,6 +156,7 @@
   },
   {
     "id": "realestate",
+    "search": "estate agent",
     "label": "Real Estate & Property",
     "category": "Estate Agent / Property",
     "product": "Custom Development",
