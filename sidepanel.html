@@ -24,6 +24,8 @@
     </section>
     <section aria-labelledby="counts-heading"><h2 id="counts-heading">Collection</h2><p id="counts">0 leads · 0 queued</p><p id="guard"></p><button id="resume-block" type="button" disabled>I resolved the block — resume</button></section>
     <section aria-labelledby="website-heading"><h2 id="website-heading">Optional website enrichment</h2><p>Only fetches a business’s own HTTPS website. Never visits social networks. Respects robots.txt and limits each site to three pages.</p><button id="enable-websites" type="button">Enable website enrichment</button><p id="website-status" aria-live="polite">Off</p></section>
+    <section aria-labelledby="export-heading"><h2 id="export-heading">Export and restore</h2><div class="actions"><button id="export-csv" type="button">Export CRM CSV</button><button id="export-json" type="button">Download backup</button></div><label>Restore JSON backup <input id="restore-file" type="file" accept="application/json,.json"></label><p id="export-status" aria-live="polite"></p></section>
+    <section aria-labelledby="dnc-heading"><h2 id="dnc-heading">Do-not-contact list</h2><p>Imported locally and applied to CSV export. One email, phone, or business name per line.</p><label>Import list <input id="dnc-file" type="file" accept="text/plain,.txt"></label><p id="dnc-status" aria-live="polite"></p></section>
     <section aria-labelledby="profile-heading"><h2 id="profile-heading">Before starting</h2><p>Use a separate Chrome profile not signed in to Google. If a CAPTCHA, consent wall, or unusual-traffic page appears, collection pauses; resolve it yourself. Do not retry around the block.</p></section>
   </main>
   <script src="sidepanel.js"></script>

@@ -67,6 +67,37 @@ startButton.addEventListener('click', async () => {
 });
 stopButton.addEventListener('click', async () => { await request('STOP'); await refresh(); });
 document.getElementById('resume-block').addEventListener('click', async () => { await request('RESUME_AFTER_HUMAN'); await refresh(); });
+document.getElementById('export-csv').addEventListener('click', async () => {
+  const result = await request('EXPORT_CSV');
+  document.getElementById('export-status').textContent = result?.ok ? `CSV download started (${result.rows} eligible rows).` : `CSV export failed: ${result?.error || 'unknown error'}`;
+});
+document.getElementById('export-json').addEventListener('click', async () => {
+  const result = await request('EXPORT_JSON');
+  document.getElementById('export-status').textContent = result?.ok ? `Backup download started (${result.leads} leads).` : `Backup failed: ${result?.error || 'unknown error'}`;
+});
+document.getElementById('restore-file').addEventListener('change', async (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  try {
+    const backup = JSON.parse(await file.text());
+    if (!window.confirm('Restore this backup and replace the current local collector data?')) return;
+    const result = await request('RESTORE_BACKUP', { backup });
+    document.getElementById('export-status').textContent = result?.ok ? `Restored ${result.leads} leads.` : `Restore failed: ${result?.error || 'invalid backup'}`;
+    await refresh();
+  } catch (error) { document.getElementById('export-status').textContent = `Restore failed: ${error.message}`; }
+  finally { event.target.value = ''; }
+});
+document.getElementById('dnc-file').addEventListener('change', async (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  try {
+    const entries = (await file.text()).split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, 50_000);
+    const stored = await chrome.storage.local.get(['settings']);
+    await chrome.storage.local.set({ settings: { ...(stored.settings || {}), doNotContact: entries } });
+    document.getElementById('dnc-status').textContent = `Imported ${entries.length} local exclusion entries.`;
+  } catch (error) { document.getElementById('dnc-status').textContent = `Import failed: ${error.message}`; }
+  finally { event.target.value = ''; }
+});
 document.getElementById('enable-websites').addEventListener('click', async () => {
   const stored = await chrome.storage.local.get(['settings']);
   const currentlyEnabled = stored.settings?.websiteEnrichment === true;

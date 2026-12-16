@@ -1,0 +1,29 @@
+{
+  "competitor_types": ["Software House / IT Services"],
+  "competitor_exclusions": [
+    "software house", "software company", "software firm", "it company", "it firm", "it services",
+    "tech company", "technology company", "web development", "app development", "web design",
+    "software developer", "systems integration", "web hosting", "digital marketing agency",
+    "digital agency", "seo agency", "seo company"
+  ],
+  "education_signals": [
+    "school", "schools", "academy", "college", "institute", "tuition center", "coaching center",
+    "training center", "learning center", "o levels", "a levels", "montessori"
+  ],
+  "structural_exclusions": [
+    "mosque", "masjid", "park", "playground", "residence", "apartment", "housing society", "museum",
+    "library", "monument", "shrine", "tourist attraction", "imambargah", "church", "gurdwara", "temple",
+    "graveyard", "cemetery", "government office", "police station", "fire station"
+  ],
+  "scoring": {
+    "no_website": 20,
+    "social_no_website": 8,
+    "site_no_social": 4,
+    "review_budget": {"400": 18, "151": 15, "51": 10, "11": 5, "1": 2, "0": -3},
+    "email_present": 4,
+    "phone_present": 3,
+    "recent_reviews": 5,
+    "online_booking_penalty": 4,
+    "competitor_cap": 25
+  }
+}

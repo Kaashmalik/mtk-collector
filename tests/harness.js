@@ -29,6 +29,7 @@ function createChrome() {
       onMessage: eventSlot(),
       onInstalled: eventSlot(),
       onStartup: eventSlot(),
+      getURL(relativePath) { return `chrome-extension://test/${relativePath}`; },
       sendMessage: async (message) => new Promise((resolve, reject) => {
         let settled = false;
         let expectsAsync = false;

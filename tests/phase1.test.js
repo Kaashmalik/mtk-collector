@@ -136,6 +136,7 @@ test('background queue insertion is idempotent and does not reset saved progress
   const fake = require('./harness').createChrome();
   const data = { jobs: [], events: [] };
   const MTK = {
+    createBackup: (value) => value,
     jobKey: (job) => `${job.keyword}|${job.city}|${job.cc}`,
     Store: {
       async getAll(name) { return data[name] || []; },
@@ -158,6 +159,7 @@ test('blocked result pauses collection, starts cooldown, and leaves the page for
   const fake = require('./harness').createChrome();
   const data = { jobs: [{ job_key: 'pharmacy|Lahore|PK', keyword: 'pharmacy', city: 'Lahore', cc: 'PK', status: 'running', active_tab_id: 1, lease_owner: 'worker' }], events: [] };
   const MTK = {
+    createBackup: (value) => value,
     GUARD_DEFAULTS: { maxTabs: 2, dailyLeadCap: 300 },
     nextCooldown: (strikes) => [15, 30, 60, 120][Math.min(strikes - 1, 3)],
     recordBlock(state) { const strikes = (state.strikes || 0) + 1; return { strikes, blocksToday: (state.blocksToday || 0) + 1, cooldownUntil: Date.now() + 900000, stopForDay: (state.blocksToday || 0) + 1 >= 2, requiresHuman: true, day: new Date().toISOString().slice(0, 10) }; },

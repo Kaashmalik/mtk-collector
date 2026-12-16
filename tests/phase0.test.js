@@ -38,7 +38,8 @@ test('shared waitFor resolves once predicate becomes true', async () => {
 
 test('background responds to ping and creates its recurring alarm', async () => {
   const fake = createChrome();
-  loadSource('background.js', { fake });
+  const MTK = { createBackup: (data) => data, Store: { async getAll() { return []; } } };
+  loadSource('background.js', { fake, globals: { MTK } });
   const response = await fake.chrome.runtime.sendMessage({ type: 'PING' });
   assert.equal(JSON.stringify(response), JSON.stringify({ ok: true, version: '0.1.0' }));
   assert.equal((await fake.chrome.alarms.getAll())[0].name, 'mtk-collector-tick');

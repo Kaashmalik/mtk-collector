@@ -2,7 +2,7 @@
 
 if (typeof importScripts === 'function') importScripts(
   'lib/normalize.js', 'lib/phone-rules.js', 'lib/selectors.js', 'lib/parse-card.js',
-  'lib/dedupe.js', 'lib/queue.js', 'lib/guard.js', 'lib/parse-panel.js', 'lib/store.js'
+  'lib/dedupe.js', 'lib/queue.js', 'lib/guard.js', 'lib/parse-panel.js', 'lib/score.js', 'lib/export.js', 'lib/store.js'
 );
 
 (() => {
@@ -10,7 +10,58 @@ if (typeof importScripts === 'function') importScripts(
   const chromeApi = globalThis.chrome;
   const ownerPrefix = `worker-${Date.now().toString(36)}`;
   let ownerSequence = 0;
+  let industriesPromise;
+  let scoringConfigPromise;
   const dailyKey = () => `daily-${new Date().toISOString().slice(0, 10)}`;
+  async function getConfig(filename, kind) {
+    if (kind === 'industries') {
+      industriesPromise ||= fetch(chromeApi.runtime.getURL(filename)).then((response) => response.json());
+      return industriesPromise;
+    }
+    scoringConfigPromise ||= fetch(chromeApi.runtime.getURL(filename)).then((response) => response.json());
+    return scoringConfigPromise;
+  }
+  async function scoreLead(lead) {
+    const [industries, scoring] = await Promise.all([getConfig('config/industries.json', 'industries'), getConfig('config/scoring.json', 'scoring')]);
+    return MTK.scoreLead(lead, industries, scoring);
+  }
+  async function ensureOffscreen() {
+    if (!await chromeApi.offscreen.hasDocument()) await chromeApi.offscreen.createDocument({ url: 'offscreen.html', reasons: ['DOM_PARSER'], justification: 'Parse websites and create user-requested export downloads.' });
+  }
+  async function downloadFile(filename, mimeType, content) {
+    await ensureOffscreen();
+    return withTimeout(chromeApi.runtime.sendMessage({ target: 'offscreen', type: 'DOWNLOAD_FILE', filename, mimeType, content }), 20_000);
+  }
+  async function makeBackup() {
+    const [leads, jobs, checkpoints, events, seen, local] = await Promise.all([
+      MTK.Store.getAll('leads'), MTK.Store.getAll('jobs'), MTK.Store.getAll('checkpoints'), MTK.Store.getAll('events'), MTK.Store.getAll('seen'),
+      chromeApi.storage.local.get(['settings', 'guard', 'stats'])
+    ]);
+    return MTK.createBackup({ leads, jobs, checkpoints, events, seen, settings: local.settings || {}, guard: local.guard || {}, stats: local.stats || {} });
+  }
+  async function dailyBackup() {
+    const day = dailyKey();
+    const local = await chromeApi.storage.local.get(['lastBackupDay']);
+    if (local.lastBackupDay === day) return;
+    const backup = await makeBackup();
+    if (!backup.leads.length) return;
+    const result = await downloadFile(`mtk-collector/backup-${day}.json`, 'application/json', JSON.stringify(backup));
+    if (result?.ok) await chromeApi.storage.local.set({ lastBackupDay: day });
+  }
+  async function restoreBackup(value) {
+    const backup = MTK.parseBackup(value);
+    await stop('restore');
+    await MTK.Store.clearAll();
+    for (const lead of backup.leads) await MTK.Store.restoreRecord('leads', lead);
+    for (const job of backup.jobs) await MTK.Store.restoreRecord('jobs', job);
+    for (const checkpoint of backup.checkpoints || []) await MTK.Store.restoreRecord('checkpoints', checkpoint);
+    for (const item of backup.events || []) await MTK.Store.restoreRecord('events', item);
+    for (const item of backup.seen || []) await MTK.Store.restoreRecord('seen', item);
+    await chromeApi.storage.local.set({ running: false, workers: [], settings: backup.settings || {}, guard: backup.guard || {}, stats: backup.stats || {} });
+    await chromeApi.storage.local.remove(['lastBackupDay']);
+    await event('backup_restored', { leads: backup.leads.length });
+    return { ok: true, leads: backup.leads.length };
+  }
   function scheduleDrive(delayMs) { setTimeout(() => void drive(), delayMs); }
   function withTimeout(promise, timeoutMs = 20_000) {
     return new Promise((resolve, reject) => {
@@ -206,7 +257,8 @@ if (typeof importScripts === 'function') importScripts(
     for (const entry of savedRecords) {
       const enriched = await enrichWebsite(entry.record, tabId, job);
       if (enriched._blocked) return;
-      entry.record = enriched;
+      entry.record = await scoreLead(enriched);
+      await MTK.Store.saveLead(entry.record);
     }
     const nextPage = Number(job.page || 1) + 1;
     const emptyPages = pageAdded === 0 ? Number(job.empty_pages || 0) + 1 : 0;
@@ -334,6 +386,20 @@ if (typeof importScripts === 'function') importScripts(
       }
       if (message.type === 'START') return sendResponse(await start(message.jobs || []));
       if (message.type === 'STOP') return sendResponse(await stop());
+      if (message.type === 'EXPORT_CSV') {
+        const [leads, local, industries, scoring] = await Promise.all([MTK.Store.getAll('leads'), chromeApi.storage.local.get(['settings']), getConfig('config/industries.json', 'industries'), getConfig('config/scoring.json', 'scoring')]);
+        const content = MTK.toCsv(leads, { doNotContact: local.settings?.doNotContact || [], industries, scoringConfig: scoring });
+        const filename = `mtk-collector/leads-${new Date().toISOString().slice(0, 10)}.csv`;
+        const result = await downloadFile(filename, 'text/csv;charset=utf-8', content);
+        return sendResponse({ ok: Boolean(result?.ok), filename, rows: Math.max(0, content.trimEnd().split(/\r?\n/).length - 1), error: result?.error || '' });
+      }
+      if (message.type === 'EXPORT_JSON') {
+        const backup = await makeBackup();
+        const filename = `mtk-collector/backup-${new Date().toISOString().slice(0, 10)}.json`;
+        const result = await downloadFile(filename, 'application/json', JSON.stringify(backup));
+        return sendResponse({ ok: Boolean(result?.ok), filename, leads: backup.leads.length, error: result?.error || '' });
+      }
+      if (message.type === 'RESTORE_BACKUP') return sendResponse(await restoreBackup(message.backup));
       if (message.type === 'RESUME_AFTER_HUMAN') return sendResponse(await resumeAfterHuman());
       if (message.type === 'PAGE_READY') {
         const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
@@ -364,7 +430,10 @@ if (typeof importScripts === 'function') importScripts(
       if (job) await scanTab(tabId, job);
     });
   });
-  chromeApi.alarms.onAlarm.addListener((alarm) => { if (alarm.name === ALARM_NAME) void drive(); });
+  chromeApi.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === ALARM_NAME) void drive();
+    if (alarm.name === 'mtk-collector-daily-backup') void dailyBackup();
+  });
   chromeApi.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
     void chromeApi.storage.local.get(['workers']).then(async ({ workers = [] }) => {
       const worker = workers.find((entry) => entry.tabId === removedTabId);
@@ -384,8 +453,13 @@ if (typeof importScripts === 'function') importScripts(
       if (job?.status === 'running') await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: 'tab_closed' });
     });
   });
-  chromeApi.runtime.onInstalled.addListener(() => void chromeApi.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 }));
-  chromeApi.runtime.onStartup.addListener(() => void chromeApi.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 }));
-  void chromeApi.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
-  void chromeApi.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+  async function initialize() {
+    await chromeApi.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
+    await chromeApi.alarms.create('mtk-collector-daily-backup', { periodInMinutes: 1440 });
+    await chromeApi.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+    await dailyBackup();
+  }
+  chromeApi.runtime.onInstalled.addListener(() => void initialize());
+  chromeApi.runtime.onStartup.addListener(() => void initialize());
+  void initialize();
 })();

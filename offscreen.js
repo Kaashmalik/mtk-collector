@@ -120,9 +120,22 @@
     return { ok: true, email: [...emails][0] || '', email_list: [...emails], whatsapp_link: whatsapp, social_links: socialLinks, booking_providers: [...bookings], local_business: localBusiness, cms, website_alive: 'yes', pages_checked: pages.length, stages: { website: 'done' } };
   }
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message?.target !== 'offscreen' || message?.type !== 'ENRICH_WEBSITE') return false;
-    void collectWebsite(message.website).then(sendResponse).catch((error) => sendResponse({ ok: false, reason: error.message || 'website_parser_error', website_alive: 'unknown' }));
-    return true;
+    if (message?.target !== 'offscreen') return false;
+    if (message.type === 'DOWNLOAD_FILE') {
+      const filename = String(message.filename || '');
+      if (!/^mtk-collector\/[a-z0-9._-]+$/i.test(filename)) { sendResponse({ ok: false, error: 'invalid_filename' }); return false; }
+      const objectUrl = URL.createObjectURL(new Blob([String(message.content || '')], { type: message.mimeType || 'application/octet-stream' }));
+      void chrome.downloads.download({ url: objectUrl, filename, saveAs: false })
+        .then((id) => sendResponse({ ok: true, id }))
+        .catch((error) => sendResponse({ ok: false, error: error.message || 'download_failed' }))
+        .finally(() => setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000));
+      return true;
+    }
+    if (message.type === 'ENRICH_WEBSITE') {
+      void collectWebsite(message.website).then(sendResponse).catch((error) => sendResponse({ ok: false, reason: error.message || 'website_parser_error', website_alive: 'unknown' }));
+      return true;
+    }
+    return false;
   });
   globalThis.MTKOffscreen = Object.freeze({ collectWebsite, fetchBounded });
 })();

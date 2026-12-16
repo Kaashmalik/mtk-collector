@@ -31,7 +31,8 @@ function makeObjectStore(backing) {
     getAll() { return requestFor(() => [...backing.data.values()].map((value) => structuredClone(value))); },
     put(value) { return requestFor(() => { const copy = structuredClone(value); const key = keyFor(copy); backing.data.set(key, copy); return key; }); },
     add(value) { return requestFor(() => { const copy = structuredClone(value); const key = keyFor(copy); if (backing.data.has(key)) throw new Error('ConstraintError'); backing.data.set(key, copy); return key; }); },
-    delete(key) { return requestFor(() => backing.data.delete(key)); }
+    delete(key) { return requestFor(() => backing.data.delete(key)); },
+    clear() { return requestFor(() => { backing.data.clear(); return undefined; }); }
   };
 }
 
