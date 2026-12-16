@@ -12,6 +12,12 @@ if (typeof importScripts === 'function') importScripts(
   const chromeApi = globalThis.chrome;
   const ownerPrefix = `worker-${Date.now().toString(36)}`;
   let ownerSequence = 0;
+  const activeScans = new Set();
+  let offscreenInFlight = null;
+  let restoring = false;
+  let activeDrives = 0;
+  let activeMutations = 0;
+  let drainInFlight = null;
   let industriesPromise;
   let scoringConfigPromise;
   const dailyKey = () => `daily-${new Date().toISOString().slice(0, 10)}`;
@@ -28,12 +34,49 @@ if (typeof importScripts === 'function') importScripts(
     return MTK.scoreLead(lead, industries, scoring);
   }
   async function ensureOffscreen() {
-    if (!await chromeApi.offscreen.hasDocument()) await chromeApi.offscreen.createDocument({ url: 'offscreen.html', reasons: ['DOM_PARSER'], justification: 'Parse websites and create user-requested export downloads.' });
+    if (!offscreenInFlight) offscreenInFlight = (async () => {
+      if (!chromeApi.offscreen?.createDocument) throw new Error('offscreen_unavailable');
+      let exists;
+      if (chromeApi.offscreen.hasDocument) exists = await chromeApi.offscreen.hasDocument();
+      else if (chromeApi.runtime.getContexts) exists = (await chromeApi.runtime.getContexts({
+        contextTypes: ['OFFSCREEN_DOCUMENT'], documentUrls: [chromeApi.runtime.getURL('offscreen.html')]
+      })).length > 0;
+      else if (globalThis.clients?.matchAll) exists = (await globalThis.clients.matchAll()).some((client) =>
+        client.url === chromeApi.runtime.getURL('offscreen.html'));
+      else throw new Error('offscreen_detection_unavailable');
+      if (!exists) await chromeApi.offscreen.createDocument({ url: 'offscreen.html', reasons: ['DOM_PARSER', 'BLOBS'],
+        justification: 'Parse public business HTML and create Blob URLs for collector downloads.' });
+    })().finally(() => { offscreenInFlight = null; });
+    return offscreenInFlight;
+  }
+  async function releaseDownload(details) {
+    try {
+      await chromeApi.runtime.sendMessage({ target: 'offscreen', type: 'RELEASE_DOWNLOAD_URL', ...details });
+    } catch (_) { /* the offscreen document may already have closed */ }
   }
   async function downloadFile(filename, mimeType, content) {
+    if (!/^mtk-collector\/[a-z0-9._-]+$/i.test(String(filename || ''))) return { ok: false, error: 'invalid_filename' };
+    if (!chromeApi.downloads?.download || !chromeApi.downloads?.search) return { ok: false, error: 'downloads_unavailable' };
     await ensureOffscreen();
-    return withTimeout(chromeApi.runtime.sendMessage({ target: 'offscreen', type: 'DOWNLOAD_FILE', filename, mimeType, content }), 20_000);
+    const created = await withTimeout(chromeApi.runtime.sendMessage({ target: 'offscreen', type: 'CREATE_DOWNLOAD_URL', filename, mimeType, content }));
+    if (!created?.ok || !String(created.url).startsWith('blob:')) return { ok: false, error: created?.error || 'download_url_failed' };
+    try {
+      // Only the worker has chrome.downloads; offscreen contexts only have runtime.
+      const id = await chromeApi.downloads.download({ url: created.url, filename, saveAs: false });
+      const attached = await withTimeout(chromeApi.runtime.sendMessage({ target: 'offscreen', type: 'ATTACH_DOWNLOAD_ID', url: created.url, id }));
+      if (!attached?.ok) throw new Error(attached?.error || 'download_tracking_failed');
+      // A small Blob download may finish before ATTACH_DOWNLOAD_ID/onChanged.
+      const [download] = await chromeApi.downloads.search({ id });
+      if (['complete', 'interrupted'].includes(download?.state)) await releaseDownload({ id });
+      return { ok: true, id };
+    } catch (error) {
+      await releaseDownload({ url: created.url });
+      return { ok: false, error: error?.message || 'download_failed' };
+    }
   }
+  chromeApi.downloads?.onChanged?.addListener((delta) => {
+    if (['complete', 'interrupted'].includes(delta.state?.current)) void releaseDownload({ id: delta.id });
+  });
   async function makeBackup() {
     const [leads, jobs, checkpoints, events, seen, local] = await Promise.all([
       MTK.Store.getAll('leads'), MTK.Store.getAll('jobs'), MTK.Store.getAll('checkpoints'), MTK.Store.getAll('events'), MTK.Store.getAll('seen'),
@@ -52,17 +95,26 @@ if (typeof importScripts === 'function') importScripts(
   }
   async function restoreBackup(value) {
     const backup = MTK.parseBackup(value);
-    await stop('restore');
-    await MTK.Store.clearAll();
-    for (const lead of backup.leads) await MTK.Store.restoreRecord('leads', lead);
-    for (const job of backup.jobs) await MTK.Store.restoreRecord('jobs', job);
-    for (const checkpoint of backup.checkpoints || []) await MTK.Store.restoreRecord('checkpoints', checkpoint);
-    for (const item of backup.events || []) await MTK.Store.restoreRecord('events', item);
-    for (const item of backup.seen || []) await MTK.Store.restoreRecord('seen', item);
-    await chromeApi.storage.local.set({ running: false, workers: [], settings: backup.settings || {}, guard: backup.guard || {}, stats: backup.stats || {} });
-    await chromeApi.storage.local.remove(['lastBackupDay']);
-    await event('backup_restored', { leads: backup.leads.length });
-    return { ok: true, leads: backup.leads.length };
+    if (restoring || activeScans.size || activeDrives || activeMutations || drainInFlight) return { ok: false, error: 'restore_busy_stop_and_wait' };
+    restoring = true;
+    try {
+      const current = await chromeApi.storage.local.get(['running', 'workers', 'settings']);
+      if (current.running || current.workers?.length) return { ok: false, error: 'restore_requires_stopped_collection' };
+      // A secret-free pre-restore snapshot protects data across settings/IDB boundaries.
+      const before = await makeBackup();
+      const recovery = await downloadFile(`mtk-collector/pre-restore-${Date.now()}.json`, 'application/json', JSON.stringify(before));
+      if (!recovery.ok) return { ok: false, error: `pre_restore_backup_failed: ${recovery.error}` };
+      const restoredSettings = { ...(backup.settings || {}) };
+      if (current.settings?.crm?.token) restoredSettings.crm = { ...current.settings.crm };
+      // All database replacement and sent-history removal commit together. Never swallow
+      // an outbox read error or clear pending work to restore it one row at a time.
+      const undeliveredKept = await MTK.Store.replaceFromBackup(backup);
+      await chromeApi.storage.local.set({ running: false, workers: [], settings: restoredSettings,
+        guard: backup.guard || {}, stats: backup.stats || {} });
+      await chromeApi.storage.local.remove(['lastBackupDay']);
+      await event('backup_restored', { leads: backup.leads.length, undelivered_kept: undeliveredKept });
+      return { ok: true, leads: backup.leads.length, undeliveredKept, crmTokenNeeded: !restoredSettings.crm?.token };
+    } finally { restoring = false; }
   }
   function scheduleDrive(delayMs) {
     const timer = setTimeout(() => void drive(), delayMs);
@@ -226,14 +278,18 @@ if (typeof importScripts === 'function') importScripts(
       if (!keys.has(key)) continue;
       // A re-queue refreshes the payload snapshot but keeps the attempt ladder: a human
       // hammering "Sync now" must not reset the exponential backoff.
-      const existing = typeof MTK.Store.getOutboxEntry === 'function' ? await MTK.Store.getOutboxEntry(key) : null;
-      await MTK.Store.saveOutboxEntry({ lead_key: key, status: 'pending', attempts: Number(existing?.attempts || 0), next_attempt_at: Number(existing?.next_attempt_at || 0), last_error: existing?.last_error || '', queued_at: Date.now(), sent_at: 0, payload: MTK.Sync.mapsItem(lead) });
+      await MTK.Store.queueOutboxEntry(key, MTK.Sync.mapsItem(lead));
       queued += 1;
     }
     if (queued) await event('crm_queued', { queued });
     return queued;
   }
-  async function drainOutbox({ force = false } = {}) {
+  function drainOutbox(options = {}) {
+    if (restoring) return Promise.resolve({ ok: false, error: 'restore_in_progress', sent: 0, failed: 0 });
+    if (!drainInFlight) drainInFlight = drainOutboxOnce(options).finally(() => { drainInFlight = null; });
+    return drainInFlight;
+  }
+  async function drainOutboxOnce({ force = false } = {}) {
     if (!MTK.Sync?.sendBatch) return { ok: false, error: 'sync_unavailable', sent: 0, failed: 0 };
     const crm = await crmSettings();
     if (!crm.baseUrl || !crm.token) return { ok: false, error: 'not_configured', sent: 0, failed: 0 };
@@ -253,24 +309,27 @@ if (typeof importScripts === 'function') importScripts(
         const result = await MTK.Sync.sendBatch(crm, batch.map((entry) => entry.payload), 'maps sync');
         // Inserted and duplicates both mean the CRM holds the row; a resend of the same
         // lead_key is a no-op upsert either way.
-        for (const entry of batch) await MTK.Store.saveOutboxEntry({ ...entry, status: 'sent', sent_at: Date.now(), last_error: '' });
-        sent += batch.length;
-        await event('crm_sync', { sent: batch.length, inserted: result.inserted, duplicates: result.duplicates });
+        let acknowledged = 0;
+        for (const entry of batch) {
+          if (await MTK.Store.updateOutboxIfCurrent(entry, { status: 'sent', sent_at: Date.now(), last_error: '' })) acknowledged += 1;
+        }
+        sent += acknowledged;
+        await event('crm_sync', { sent: acknowledged, inserted: result.inserted, duplicates: result.duplicates });
       } catch (error) {
         const authProblem = error?.status === 401 || error?.status === 403;
+        let appliedFailures = 0;
         for (const entry of batch) {
           const attempts = Number(entry.attempts || 0) + 1;
           const throttled = error?.status === 429;
-          await MTK.Store.saveOutboxEntry({
-            ...entry,
+          if (await MTK.Store.updateOutboxIfCurrent(entry, {
             status: authProblem ? 'auth_error' : 'failed',
             attempts,
             next_attempt_at: Date.now() + (MTK.Sync.backoffMs ? MTK.Sync.backoffMs(attempts, throttled) : 5 * 60_000),
             last_error: String(error?.message || error).slice(0, 300)
-          });
+          })) appliedFailures += 1;
         }
-        failed += batch.length;
-        await event('crm_sync_failed', { count: batch.length, http: error?.status || 0, error: String(error?.message || error).slice(0, 300) });
+        failed += appliedFailures;
+        await event('crm_sync_failed', { count: appliedFailures, http: error?.status || 0, error: String(error?.message || error).slice(0, 300) });
         // Auth problems (and dead networks) fail every later batch the same way — stop.
         break;
       }
@@ -397,10 +456,8 @@ if (typeof importScripts === 'function') importScripts(
     if (!await websiteEnrichmentEnabled()) return record;
     const granted = await chromeApi.permissions.contains({ origins: ['https://*/*'] });
     if (!granted) { await event('website_permission_missing', { lead_key: record.lead_key }); return record; }
-    if (!await chromeApi.offscreen.hasDocument()) {
-      await chromeApi.offscreen.createDocument({ url: 'offscreen.html', reasons: ['DOM_PARSER'], justification: 'Parse the business website HTML selected by the user for public contact details.' });
-    }
     try {
+      await ensureOffscreen();
       const result = await withTimeout(chromeApi.runtime.sendMessage({ target: 'offscreen', type: 'ENRICH_WEBSITE', website: record.website }), 60_000);
       if (result?.blocked) {
         await recordWebsiteBlock(record);
@@ -490,11 +547,16 @@ if (typeof importScripts === 'function') importScripts(
           continue;
         }
         const panel = panelResult.panel;
-        const enriched = { ...entry.record, field_sources: { ...(entry.record.field_sources || {}), ...(panel.field_sources || {}) }, stages: { ...(entry.record.stages || {}), panel: 'done' } };
+        const enriched = { ...entry.record, field_sources: { ...(entry.record.field_sources || {}) }, stages: { ...(entry.record.stages || {}), panel: 'done' } };
         for (const field of ['name', 'category', 'address', 'phone', 'website', 'hours', 'plus_code', 'cid', 'place_id', 'closed', 'lat', 'lon']) {
           const oldSource = entry.record.field_sources?.[field] || {};
           const newSource = panel.field_sources?.[field] || {};
-          if (panel[field] && (!enriched[field] || (Number(newSource.conf || 0) >= Number(oldSource.conf || 0) && (Date.parse(newSource.at || '') || 0) >= (Date.parse(oldSource.at || '') || 0)))) enriched[field] = panel[field];
+          if (panel[field] != null && panel[field] !== '' && (enriched[field] == null || enriched[field] === ''
+            || (Number(newSource.conf || 0) >= Number(oldSource.conf || 0) && (Date.parse(newSource.at || '') || 0) >= (Date.parse(oldSource.at || '') || 0)))) {
+            enriched[field] = panel[field];
+            if (panel.field_sources?.[field]) enriched.field_sources[field] = { ...newSource, v: panel[field] };
+            else if (entry.record[field] !== panel[field]) delete enriched.field_sources[field];
+          }
         }
         enriched.has_website = enriched.website ? 'yes' : 'no';
         if (enriched.phone) {
@@ -639,11 +701,18 @@ if (typeof importScripts === 'function') importScripts(
     }
   }
   async function scanTab(tabId, job) {
-    const currentWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
-    const currentWorker = currentWorkers.find((worker) => worker.tabId === tabId);
-    if (currentWorker?.scanning) return;
-    if (currentWorker) await chromeApi.storage.local.set({ workers: currentWorkers.map((worker) => worker.tabId === tabId ? { ...worker, scanning: true } : worker) });
+    // Acquire before the first await; readiness/alarm events can arrive concurrently.
+    // Persisted scanning is diagnostic only and cannot lock a restarted worker.
+    if (restoring || activeScans.has(tabId)) return;
+    activeScans.add(tabId);
     try {
+      const currentWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+      const currentWorker = currentWorkers.find((worker) => worker.tabId === tabId);
+      if (currentWorker?.scanning && currentWorker.scanOwner !== ownerPrefix) {
+        await event('stale_scan_recovered', { job_key: job.job_key, previous_owner: String(currentWorker.scanOwner || 'unknown') });
+      }
+      if (currentWorker) await chromeApi.storage.local.set({ workers: currentWorkers.map((worker) => worker.tabId === tabId
+        ? { ...worker, scanning: true, scanOwner: ownerPrefix, scanStartedAt: Date.now() } : worker) });
       // The whole feed scan runs inside collectFeed: extract → save → panels → scroll,
       // one service-worker-driven iteration at a time (Eclair's MAPS_STEP discipline).
       await collectFeed(tabId, job);
@@ -658,13 +727,20 @@ if (typeof importScripts === 'function') importScripts(
         await event('content_unavailable', { job_key: job.job_key, reason: retryError.message });
       }
     } finally {
-      const latestWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
-      if (latestWorkers.some((worker) => worker.tabId === tabId)) {
-        await chromeApi.storage.local.set({ workers: latestWorkers.map((worker) => worker.tabId === tabId ? { ...worker, scanning: false } : worker) });
-      }
+      try {
+        const latestWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+        if (latestWorkers.some((worker) => worker.tabId === tabId)) {
+          await chromeApi.storage.local.set({ workers: latestWorkers.map((worker) => worker.tabId === tabId ? { ...worker, scanning: false } : worker) });
+        }
+      } finally { activeScans.delete(tabId); }
     }
   }
-  async function drive() {
+  function drive() {
+    if (restoring) return Promise.resolve();
+    activeDrives += 1;
+    return driveOnce().finally(() => { activeDrives -= 1; });
+  }
+  async function driveOnce() {
     const current = await state();
     if (!current.running) return;
     const local = await chromeApi.storage.local.get(['guard', 'stats', 'workers']);
@@ -731,6 +807,7 @@ if (typeof importScripts === 'function') importScripts(
   async function handleMessage(message, sender, sendResponse) {
     try {
       if (!message || typeof message.type !== 'string') return sendResponse({ ok: false, error: 'invalid_message' });
+      if (restoring && !['PING', 'PING_CONTENT', 'GET_STATE'].includes(message.type)) return sendResponse({ ok: false, error: 'restore_in_progress' });
       if (message.type === 'PING') return sendResponse({ ok: true, version: VERSION });
       // Keep-alive ping from content scripts during active runs: receiving it resets the
       // service-worker idle timer so pacing gaps of 60-120s don't kill the worker mid-run.
@@ -871,7 +948,10 @@ if (typeof importScripts === 'function') importScripts(
   }
   chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.target === 'offscreen') return false;
-    void handleMessage(message, sender, sendResponse);
+    const mutation = ['START', 'STOP', 'ADD_JOBS', 'CANCEL_JOB', 'RETRY_JOB', 'RESUME_AFTER_HUMAN',
+      'DELETE_LEAD', 'QUEUE_SYNC', 'SYNC_ALL'].includes(message?.type);
+    if (mutation) activeMutations += 1;
+    void handleMessage(message, sender, sendResponse).finally(() => { if (mutation) activeMutations -= 1; });
     return true;
   });
   chromeApi.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {

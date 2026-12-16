@@ -2,7 +2,7 @@
 
 **Date:** 16 December 2026 (2026-12-16)
 **Owner:** MTK Codex
-**Status:** Proposed implementation plan; not an implementation or live-validation report.
+**Status:** Implementation in progress; extension-side Phase 1 changes have automated regression coverage (see §15.5). Browser and CRM acceptance gates remain open.
 **Core stack:** Google Maps + Google Search + first-party business websites + approved industry lists + CRM referrals.
 
 ## Contents
@@ -776,8 +776,8 @@ Warnings: parser drift, feed timeout, growing enrichment queue, oldest pending a
 
 ### 15.4 Build checklist
 
-- [ ] Approve Phase 0/1 scope; reproduce critical failures.
-- [ ] Correct browser parsing, download, backup and pending-work safety.
+- [x] Approve extension Phase 1 scope; reproduce critical collector failures.
+- [ ] Correct browser parsing, download, backup and pending-work safety. *(Extension changes and Node tests implemented; real Chrome acceptance pending, see §15.5.)*
 - [ ] Prove ownership/restart/cancellation recovery.
 - [ ] Separate discovery/enrichment with resource bounds.
 - [ ] Approve catalog, keyword packs, source scope and UI terminology.
@@ -788,6 +788,44 @@ Warnings: parser drift, feed timeout, growing enrichment queue, oldest pending a
 - [ ] Prove dashboard scale/accessibility and correct exports.
 - [ ] Complete measured pilots and migration/rollback rehearsal.
 - [ ] Obtain separate approval for implementation, live runs, release, commit/push and deployment.
+
+### 15.5 Implementation log
+
+**16 December 2026 — extension-side Phase 1, local working-tree implementation.**
+Reviewed `phase1-correctness-data-safety.txt` and implemented all its collector
+behaviors, tightening the scan-lock race, restore failure handling and stale-reply
+checks rather than applying those portions verbatim. No release, commit, push,
+deployment or live collection is implied by these edits.
+
+Baseline: `node --test` **72 passed, 0 failed**. Before production edits, the
+targeted regression run (`node --test tests/plan-phase1.test.js tests/phase3.test.js
+tests/phase4a.test.js`) reported **17 passed, 13 failed**, exposing the existing
+parser, backup, outbox, download, merge, identity and sync failures. After changes,
+`node --test`: **97 passed, 0 failed** on Windows / Node **v24.19.0**.
+
+| Finding | Implemented behavior |
+|---|---|
+| F01 | Case-insensitive feed span detection; fixture DOM exposes Chrome-style `tagName`/`localName` |
+| F02 | Process-local scan lock acquired before any await; persisted stale flags recover with an event |
+| F03 | Allowlisted portable settings; tokens excluded on backup/legacy import; existing local connection preserved or reconnection requested |
+| F04 / §10.7 | Only sent history may be trimmed; all unresolved outbox entries stay in place during atomic database restore |
+| F05 | Offscreen creates Blob URLs; worker downloads and releases them; serialized creation and capability fallbacks |
+| F08 | Value and winning provenance move together, including panel merges; unrelated/losing sources do not overwrite evidence |
+| F09 | Conflicting place ID/CID rejects a duplicate match; non-unique indexes continue through sibling hits |
+| §9.3 (partial) | Serialized drains, unique local snapshot IDs and transactional compare-and-update reject stale successes/failures; counters reflect applied updates |
+| §7.5 / §10.7 | Writes await transaction completion; restore validates keys, requires idle execution and starts a safety backup; aborted replacement rolls back database changes |
+
+Coverage is in `tests/plan-phase1.test.js` plus updated existing fixture/export
+tests. The IDB harness now models transaction completion/abort/rollback but is
+not a full browser implementation.
+
+**Remaining acceptance:** offline real-Chrome parsing/download/context checks and
+worker-kill exercises; fractional coordinates through CRM (F10); complete per-item
+receipts/server revision semantics (F11, Phase 5); broader ownership/cancellation
+fencing (Phase 2). Settings and IndexedDB are separate storage systems; the
+pre-restore backup remains the recovery path for a later settings-write failure.
+Backup files do not transfer pending payloads to another browser; restore preserves
+the current browser's unresolved queue. Rotate/revoke tokens exposed in old backups.
 
 ## 16. References
 
@@ -816,4 +854,4 @@ Chrome offscreen API: https://developer.chrome.com/docs/extensions/reference/api
 
 ---
 
-**Prepared:** 16 December 2026. **Implementation status:** not started by this document. **Next recommended action:** approve a narrowly scoped correctness/data-safety phase, not a full rewrite.
+**Prepared:** 16 December 2026. **Implementation status:** extension Phase 1 changes and Node regressions implemented locally; browser/CRM gates pending. **Next recommended action:** review the diff and complete offline Chrome acceptance before advancing to the durable-engine phase.

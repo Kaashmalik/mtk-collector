@@ -6,6 +6,8 @@ MTK Collector runs in the user's Chrome profile, stores records locally in Index
 
 > **Project status:** v1.1.0. Phases A–E of the v2 plan ([MTK_COLLECTOR_V2_PLAN.md](MTK_COLLECTOR_V2_PLAN.md)) are implemented, plus the Eclair-verified **Maps feed loop** (v1.1.0): collection drives the real `google.com/maps/search` feed from the service worker — extract before scrolling, scroll the feed container, never the window. Live Chrome pilot validation remains pending manual runs (see *Roadmap*).
 
+The dated [lead-engine upgrade plan](docs/2026-12-16-MTKCODEX-LEAD-ENGINE-PLAN.md#155-implementation-log) now has extension-side Phase 1 correctness/data-safety changes and regression tests. Real Chrome acceptance and CRM-side work remain pending; this is not a new release.
+
 ## ✨ What it does
 
 - 🧾 Opens the real Google Maps search feed (`google.com/maps/search/<query>`) and reads business cards with a selector engine that survives markup drift (ARIA-first fallbacks, drift tracking, fixture-tested — including Eclair's verified feed markers `.hfpxzc`, `.qBF1Pd`, `.MW4etd`, `.UY7F9`, `.W4Efsd`, `.UsdlK`). Ad (`/aclk`) website redirects are dropped, never stored.
@@ -41,6 +43,8 @@ Six country codes and 24 cities ([config/locations.json](config/locations.json))
 - A detected block applies a **15 → 30 → 60 → 120 min** cooldown. Two block pages in one day stop collection for that day. The watcher only clears a challenge after **two consecutive clean polls** (3 s apart), and resuming never reloads a solved page. Hidden captcha widgets don't count as blocks.
 - The service worker stays alive through long runs via a content-script keep-alive ping; STOP cancels within a breath via abortable sleeps.
 - Data remains in the browser until the user exports, backs up, or sends it to the CRM. Protect downloaded exports as business data.
+- Backups exclude CRM tokens. Restore preserves this browser's current CRM connection and every unresolved outbox item; a new browser must reconnect. Stop collection and let sync finish first. Restore validates record keys, starts a secret-free safety backup download, and replaces the database in one transaction. Pending outbox payloads remain local, not portable in the backup file.
+- If an older backup contained a capture token, revoke/rotate it in CRM and protect or remove those older files; new redaction cannot secure copies already shared.
 
 ## 🧩 How it fits together
 
@@ -93,7 +97,7 @@ lib/sync.js          Capture-token client: handshake, maps items, batches, backo
 lib/store.js         IndexedDB (DB v4): leads, jobs, events, seen, outbox
 lib/                 Parsers, normalization, scoring, guard, export logic
 config/              Locations, industries, scoring (CRM-mirrored), campaigns
-tests/               67 zero-dependency Node tests + fake-Chrome/fake-IDB harness
+tests/               Zero-dependency Node tests + fake-Chrome/fake-IDB harness
 docs/RELIABILITY.md  Reliability invariants and validation notes
 ```
 
@@ -112,7 +116,7 @@ No npm packages are required. Run from the repository root:
 node --test
 ```
 
-Current checked result: **72 passed, 0 failed** (parser fixtures — including the Eclair-structure Maps feed — feed-loop termination, challenge flow, pacing, store/outbox, sync batching and backoff, export gates, compliance list, campaign config, manifest/handshake parity). Passing tests do not establish live Google parser accuracy or live collection results.
+Current checked result: **97 passed, 0 failed** on Node v24.19.0 (Phase 1 safety regressions, browser-correct fixture tag names, feed-loop termination, challenge flow, pacing, store/outbox, transaction-abort rollback, sync serialization and stale-snapshot protection, export gates, compliance, campaign config, manifest/handshake parity). Passing tests do not establish live Google parser accuracy or live collection results.
 
 ## 📌 Roadmap and known gaps
 

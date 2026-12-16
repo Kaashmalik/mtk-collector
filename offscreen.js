@@ -3,6 +3,15 @@
 (() => {
   const DOMAIN_DELAY_MS = new Map();
   const MAX_BYTES = 2 * 1024 * 1024;
+  const downloadUrls = new Map();
+
+  function releaseDownloadUrl(url) {
+    const entry = downloadUrls.get(url);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    URL.revokeObjectURL(url);
+    downloadUrls.delete(url);
+  }
 
   const TIMEOUT_MS = 15_000;
   function normalizeSite(value) {
@@ -121,15 +130,33 @@
   }
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.target !== 'offscreen') return false;
-    if (message.type === 'DOWNLOAD_FILE') {
+    // Offscreen contexts expose runtime, not chrome.downloads. The worker owns the
+    // download and releases this URL on completion/interruption (not a fixed lifetime).
+    if (message.type === 'CREATE_DOWNLOAD_URL') {
       const filename = String(message.filename || '');
       if (!/^mtk-collector\/[a-z0-9._-]+$/i.test(filename)) { sendResponse({ ok: false, error: 'invalid_filename' }); return false; }
+      if (downloadUrls.size >= 32) { sendResponse({ ok: false, error: 'too_many_downloads' }); return false; }
       const objectUrl = URL.createObjectURL(new Blob([String(message.content || '')], { type: message.mimeType || 'application/octet-stream' }));
-      void chrome.downloads.download({ url: objectUrl, filename, saveAs: false })
-        .then((id) => sendResponse({ ok: true, id }))
-        .catch((error) => sendResponse({ ok: false, error: error.message || 'download_failed' }))
-        .finally(() => setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000));
-      return true;
+      // A worker killed before attaching a download ID must not leak orphan Blobs.
+      const timer = setTimeout(() => releaseDownloadUrl(objectUrl), 60_000);
+      if (typeof timer.unref === 'function') timer.unref();
+      downloadUrls.set(objectUrl, { id: null, timer });
+      sendResponse({ ok: true, url: objectUrl });
+      return false;
+    }
+    if (message.type === 'ATTACH_DOWNLOAD_ID') {
+      const entry = downloadUrls.get(message.url);
+      if (!entry || !Number.isInteger(message.id)) { sendResponse({ ok: false, error: 'invalid_download' }); return false; }
+      clearTimeout(entry.timer);
+      entry.id = message.id;
+      sendResponse({ ok: true });
+      return false;
+    }
+    if (message.type === 'RELEASE_DOWNLOAD_URL') {
+      if (message.url) releaseDownloadUrl(message.url);
+      else for (const [url, entry] of downloadUrls) if (entry.id === message.id) releaseDownloadUrl(url);
+      sendResponse({ ok: true });
+      return false;
     }
     if (message.type === 'ENRICH_WEBSITE') {
       void collectWebsite(message.website).then(sendResponse).catch((error) => sendResponse({ ok: false, reason: error.message || 'website_parser_error', website_alive: 'unknown' }));

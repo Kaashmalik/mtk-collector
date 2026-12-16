@@ -26,7 +26,9 @@ function parseAttrs(raw) {
 
 function createNode(tagName, attrs, parent) {
   const node = {
-    tagName: String(tagName || '').toLowerCase(),
+    // Match Chrome's HTML DOM rather than hiding case-sensitive parser bugs.
+    tagName: String(tagName || '').startsWith('#') ? String(tagName) : String(tagName || '').toUpperCase(),
+    localName: String(tagName || '').toLowerCase(),
     attrs,
     parent: parent || null,
     childNodes: [],
@@ -58,7 +60,7 @@ function parseHtml(html) {
     const tag = String(rawTag).toLowerCase();
     if (match[0].startsWith('</')) {
       for (let index = stack.length - 1; index > 0; index -= 1) {
-        if (stack[index].node.tagName === tag) { stack.length = index; break; }
+        if (stack[index].node.localName === tag) { stack.length = index; break; }
       }
       continue;
     }
@@ -93,7 +95,7 @@ function parseCompound(compound) {
 
 function matchesCompound(node, parsed) {
   if (!node || node.tagName == null || !parsed) return false;
-  if (parsed.tag && parsed.tag !== '*' && node.tagName !== parsed.tag) return false;
+  if (parsed.tag && parsed.tag !== '*' && node.localName !== parsed.tag) return false;
   for (const condition of parsed.conditions) {
     if (condition.kind === 'class') { if (!node.classList.includes(condition.value)) return false; continue; }
     if (condition.kind === 'id') { if (node.attrs.id !== condition.value) return false; continue; }

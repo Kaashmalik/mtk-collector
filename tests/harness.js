@@ -110,7 +110,11 @@ function createChrome() {
     },
     scripting: { async executeScript() { return []; } },
     sidePanel: { async setPanelBehavior() {}, async open() {} },
-    downloads: { async download(options) { state.downloads.push(structuredClone(options)); return state.downloads.length; } },
+    downloads: {
+      onChanged: eventSlot(),
+      async download(options) { state.downloads.push(structuredClone(options)); return state.downloads.length; },
+      async search({ id }) { return state.downloads[id - 1] ? [{ id, state: 'complete' }] : []; }
+    },
     permissions: {
       async request({ origins = [] } = {}) { state.grantedOrigins = [...new Set([...state.grantedOrigins, ...origins])]; return true; },
       async contains({ origins = [] } = {}) { return origins.every((origin) => state.grantedOrigins.includes(origin)); }

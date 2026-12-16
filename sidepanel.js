@@ -239,9 +239,12 @@ document.getElementById('restore-file').addEventListener('change', async (event)
   if (!file) return;
   try {
     const backup = JSON.parse(await file.text());
-    if (!window.confirm('Restore this backup and replace the current local collector data?')) return;
+    if (!window.confirm('Stop collection and wait for CRM sync to finish before restoring. Replace local collector data? A safety backup download will start first. Unsent CRM items and your current CRM connection will be kept.')) return;
     const result = await request('RESTORE_BACKUP', { backup });
-    document.getElementById('export-status').textContent = result?.ok ? `Restored ${result.leads} leads.` : `Restore failed: ${result?.error || 'invalid backup'}`;
+    document.getElementById('export-status').textContent = result?.ok
+      ? [`Restored ${result.leads} leads.`, result.undeliveredKept ? `Kept ${result.undeliveredKept} unsent CRM items.` : '',
+        result.crmTokenNeeded ? 'Backups never hold your capture token; reconnect under CRM connection.' : ''].filter(Boolean).join(' ')
+      : `Restore failed: ${result?.error || 'invalid backup'}`;
     await refresh();
   } catch (error) { document.getElementById('export-status').textContent = `Restore failed: ${error.message}`; }
   finally { event.target.value = ''; }

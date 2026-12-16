@@ -81,18 +81,19 @@ test('CSV header matches the CRM contract exactly and escapes values', () => {
   assert.match(hostile, /"\+923001234567"/, 'E.164 phone is quoted but never apostrophe-escaped');
 });
 
-test('offscreen downloads accept only collector filenames and use the fake Chrome download API', async () => {
+test('offscreen builds Blob URLs for collector filenames without chrome.downloads', async () => {
   const fake = require('./harness').createChrome();
+  delete fake.chrome.downloads;
   const { chrome } = loadSources(['lib/normalize.js', 'lib/parse-website.js', 'offscreen.js'], {
     fake,
     globals: { setTimeout(callback, delay) { return delay === 60_000 ? 1 : global.setTimeout(callback, delay); } }
   });
-  const valid = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'DOWNLOAD_FILE', filename: 'mtk-collector/test.json', mimeType: 'application/json', content: '{"schema_version":1}' });
+  const valid = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'CREATE_DOWNLOAD_URL', filename: 'mtk-collector/test.json', mimeType: 'application/json', content: '{"schema_version":1}' });
   assert.equal(valid.ok, true);
-  assert.equal(fake.state.downloads[0].filename, 'mtk-collector/test.json');
-  const invalid = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'DOWNLOAD_FILE', filename: '../outside.json', content: 'no' });
+  assert.match(valid.url, /^blob:/);
+  const invalid = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'CREATE_DOWNLOAD_URL', filename: '../outside.json', content: 'no' });
   assert.equal(invalid.ok, false);
-  assert.equal(fake.state.downloads.length, 1);
+  assert.equal(invalid.error, 'invalid_filename');
 });
 
 test('backup validation and IndexedDB restore preserve lead counts', async () => {
