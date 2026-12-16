@@ -70,7 +70,7 @@ if (typeof importScripts === 'function') importScripts(
     });
   }
 
-  async function state() { return chromeApi.storage.local.get(['running', 'workers', 'settings', 'activeDay']); }
+  async function state() { return chromeApi.storage.local.get(['running', 'workers', 'settings']); }
   async function event(type, details = {}) {
     try { await MTK.Store.addEvent({ type, details }); } catch (error) { console.error('event write failed', error); }
   }
@@ -127,15 +127,36 @@ if (typeof importScripts === 'function') importScripts(
     if (guard.stopForDay && guard.day === today) return { ok: false, error: 'daily_block_limit' };
     const jobs = await MTK.Store.getAll('jobs');
     const paused = jobs.filter((job) => job.status === 'paused' && job.last_error === 'block_detected');
-    if (paused.length) await MTK.Store.updateJob(paused[0].job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
+    for (const job of paused) await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
     await chromeApi.storage.local.set({ guard: { ...guard, stopForDay: false, requiresHuman: false }, running: true });
-    await event('human_resumed', { job_key: paused[0]?.job_key || '' });
+    await event('human_resumed', { jobs: paused.length });
     await drive();
     return { ok: true };
+  }
+  async function websiteGuardState() {
+    const day = dailyKey();
+    const local = await chromeApi.storage.local.get(['websiteGuard']);
+    const guard = local.websiteGuard?.day === day ? local.websiteGuard : { day, blocks: 0 };
+    return guard;
+  }
+  // A block on a third-party business website is NOT a Google block: it must not start the
+  // Google cooldown ladder or count toward the daily block cap. We count soft blocks per day
+  // and simply stop website enrichment for the day after three of them.
+  async function recordWebsiteBlock(record) {
+    const guard = await websiteGuardState();
+    guard.blocks = Number(guard.blocks || 0) + 1;
+    await chromeApi.storage.local.set({ websiteGuard: guard });
+    await event('website_block', { lead_key: record.lead_key || '', blocks: guard.blocks, enrichment_disabled: guard.blocks >= 3 });
+    return guard;
+  }
+  async function websiteEnrichmentEnabled() {
+    const guard = await websiteGuardState();
+    return Number(guard.blocks || 0) < 3;
   }
   async function enrichWebsite(record, tabId, job) {
     const stored = await chromeApi.storage.local.get(['settings']);
     if (!stored.settings?.websiteEnrichment || !record.website || record.email || record.email_list?.length) return record;
+    if (!await websiteEnrichmentEnabled()) return record;
     const granted = await chromeApi.permissions.contains({ origins: ['https://*/*'] });
     if (!granted) { await event('website_permission_missing', { lead_key: record.lead_key }); return record; }
     if (!await chromeApi.offscreen.hasDocument()) {
@@ -144,11 +165,10 @@ if (typeof importScripts === 'function') importScripts(
     try {
       const result = await withTimeout(chromeApi.runtime.sendMessage({ target: 'offscreen', type: 'ENRICH_WEBSITE', website: record.website }), 60_000);
       if (result?.blocked) {
-        await event('website_block', { lead_key: record.lead_key, reason: result.reason || 'challenge_page' });
-        await chromeApi.tabs.update(tabId, { url: record.website, active: true }).catch(() => {});
-        const guardState = (await chromeApi.storage.local.get(['guard'])).guard || {};
-        await blockDetected(tabId, job, guardState);
-        return { ...record, _blocked: true };
+        await recordWebsiteBlock(record);
+        const blocked = { ...record, stages: { ...(record.stages || {}), website: 'blocked' } };
+        await MTK.Store.saveLead(blocked);
+        return blocked;
       }
       if (!result?.ok) {
         await event('website_failed', { lead_key: record.lead_key, reason: result?.reason || 'no_offscreen_response' });
@@ -158,7 +178,7 @@ if (typeof importScripts === 'function') importScripts(
       }
       const { ok: _ok, ...websiteData } = result;
       const now = new Date().toISOString();
-      const enriched = { ...record, ...websiteData, has_online_booking: Boolean(result.booking_providers?.length), booking_provider: result.booking_providers?.[0] || '', last_seen: now, stages: { ...(record.stages || {}), website: 'done' } };
+      const enriched = { ...record, ...websiteData, has_online_booking: Boolean(result.booking_providers?.length), booking_provider: result.booking_providers?.[0] || '', last_seen: now, last_verified_at: now, freshness: 'fresh', stages: { ...(record.stages || {}), website: 'done' } };
       enriched.field_sources = { ...(record.field_sources || {}) };
       for (const field of ['email', 'email_list', 'whatsapp_link', 'social_links', 'website_alive']) {
         if (result[field] != null && result[field] !== '' && (!Array.isArray(result[field]) || result[field].length)) enriched.field_sources[field] = { v: result[field], src: 'website', at: now, conf: 0.95 };
@@ -190,6 +210,9 @@ if (typeof importScripts === 'function') importScripts(
       await event('parser_drift', { job_key: job.job_key, card_count: response.cardCount || 0 });
       return;
     }
+    const hits = response.selectorHits || {};
+    const driftSignals = Object.entries(hits).filter(([, index]) => Number(index) > 0);
+    if (driftSignals.length) await event('selector_fallback', { job_key: job.job_key, ...Object.fromEntries(driftSignals) });
     let collected = Number(job.collected || 0);
     let pageAdded = 0;
     const settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
@@ -204,7 +227,7 @@ if (typeof importScripts === 'function') importScripts(
       const record = { ...raw, country_code: job.cc, city: job.city, region: job.region || '', collected_from_country: settings.collectedFromCountry || '', last_seen: new Date().toISOString(), freshness: 'unverified' };
       delete record.card_index;
       record.confidence = record.phone ? 0.75 : (record.name && record.address ? 0.5 : 0.4);
-      record.field_sources = Object.fromEntries(['name', 'category', 'rating', 'review_count', 'address', 'phone', 'place_id', 'cid'].filter((field) => record[field] != null && record[field] !== '').map((field) => [field, { v: record[field], src: 'card', at: record.last_seen, conf: 0.85 }]));
+      record.field_sources = Object.fromEntries(['name', 'category', 'rating', 'review_count', 'address', 'phone', 'place_id', 'cid', 'lat', 'lon'].filter((field) => record[field] != null && record[field] !== '').map((field) => [field, { v: record[field], src: 'card', at: record.last_seen, conf: 0.85 }]));
       if (record.phone) {
         const parsedPhone = MTK.parsePhone(record.phone, job.cc);
         record.phone_e164 = parsedPhone.e164;
@@ -236,7 +259,7 @@ if (typeof importScripts === 'function') importScripts(
         }
         const panel = panelResult.panel;
         const enriched = { ...entry.record, field_sources: { ...(entry.record.field_sources || {}), ...(panel.field_sources || {}) }, stages: { ...(entry.record.stages || {}), panel: 'done' } };
-        for (const field of ['name', 'category', 'address', 'phone', 'website', 'hours', 'plus_code', 'cid', 'place_id', 'closed']) {
+        for (const field of ['name', 'category', 'address', 'phone', 'website', 'hours', 'plus_code', 'cid', 'place_id', 'closed', 'lat', 'lon']) {
           const oldSource = entry.record.field_sources?.[field] || {};
           const newSource = panel.field_sources?.[field] || {};
           if (panel[field] && (!enriched[field] || (Number(newSource.conf || 0) >= Number(oldSource.conf || 0) && (Date.parse(newSource.at || '') || 0) >= (Date.parse(oldSource.at || '') || 0)))) enriched[field] = panel[field];
@@ -248,6 +271,10 @@ if (typeof importScripts === 'function') importScripts(
           enriched.phone_type = parsedPhone.type;
         }
         enriched.confidence = enriched.website && enriched.phone ? 0.95 : enriched.phone ? 0.85 : enriched.confidence;
+        // A verified panel read is direct evidence the listing is live: promote freshness so
+        // the lead passes the export gate instead of being stuck at 'unverified'.
+        enriched.freshness = 'fresh';
+        enriched.last_verified_at = new Date().toISOString();
         await MTK.Store.saveLead(enriched);
         entry.record = enriched;
       } catch (error) {
@@ -256,7 +283,7 @@ if (typeof importScripts === 'function') importScripts(
     }
     for (const entry of savedRecords) {
       const enriched = await enrichWebsite(entry.record, tabId, job);
-      if (enriched._blocked) return;
+      entry.record = enriched;
       entry.record = await scoreLead(enriched);
       await MTK.Store.saveLead(entry.record);
     }
@@ -264,7 +291,7 @@ if (typeof importScripts === 'function') importScripts(
     const emptyPages = pageAdded === 0 ? Number(job.empty_pages || 0) + 1 : 0;
     await MTK.Store.saveCheckpoint(job.job_key, { page: Number(job.page || 1), index: Number(response.cardCount || 0) });
     const done = collected >= Number(job.target || 60) || !response.hasNext || repeatedPage || emptyPages >= 3;
-    const updated = await MTK.Store.updateJob(job.job_key, { collected, empty_pages: emptyPages, last_page_ids: pageIds, page: done ? Number(job.page || 1) : nextPage, status: done ? 'done' : 'running', lease_owner: done ? '' : job.lease_owner, lease_expires_at: done ? 0 : Date.now() + 120_000, active_tab_id: done ? null : tabId, last_error: repeatedPage ? 'repeated_page_end' : '' });
+    await MTK.Store.updateJob(job.job_key, { collected, empty_pages: emptyPages, last_page_ids: pageIds, page: done ? Number(job.page || 1) : nextPage, status: done ? 'done' : 'running', lease_owner: done ? '' : job.lease_owner, lease_expires_at: done ? 0 : Date.now() + 120_000, active_tab_id: done ? null : tabId, last_error: repeatedPage ? 'repeated_page_end' : '' });
     const stats = await chromeApi.storage.local.get(['stats']);
     const delta = Math.max(0, collected - Number(job.collected || 0));
     const daily = stats.stats?.daily?.date === dailyKey() ? stats.stats.daily : { date: dailyKey(), leads: 0 };
@@ -278,7 +305,6 @@ if (typeof importScripts === 'function') importScripts(
       const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
       const gap = MTK.randomGap();
       await chromeApi.storage.local.set({ workers: workers.map((worker) => worker.tabId === tabId ? { ...worker, nextActionAt: Date.now() + gap, nextPage: nextPage } : worker) });
-      await MTK.Store.updateJob(job.job_key, updated);
       scheduleDrive(gap);
     }
   }
@@ -388,7 +414,7 @@ if (typeof importScripts === 'function') importScripts(
       if (message.type === 'STOP') return sendResponse(await stop());
       if (message.type === 'EXPORT_CSV') {
         const [leads, local, industries, scoring] = await Promise.all([MTK.Store.getAll('leads'), chromeApi.storage.local.get(['settings']), getConfig('config/industries.json', 'industries'), getConfig('config/scoring.json', 'scoring')]);
-        const content = MTK.toCsv(leads, { doNotContact: local.settings?.doNotContact || [], industries, scoringConfig: scoring });
+        const content = MTK.toCsv(leads, { doNotContact: local.settings?.doNotContact || [], industries, scoringConfig: scoring, includeUnverified: Boolean(message.includeUnverified) });
         const filename = `mtk-collector/leads-${new Date().toISOString().slice(0, 10)}.csv`;
         const result = await downloadFile(filename, 'text/csv;charset=utf-8', content);
         return sendResponse({ ok: Boolean(result?.ok), filename, rows: Math.max(0, content.trimEnd().split(/\r?\n/).length - 1), error: result?.error || '' });

@@ -68,8 +68,9 @@ startButton.addEventListener('click', async () => {
 stopButton.addEventListener('click', async () => { await request('STOP'); await refresh(); });
 document.getElementById('resume-block').addEventListener('click', async () => { await request('RESUME_AFTER_HUMAN'); await refresh(); });
 document.getElementById('export-csv').addEventListener('click', async () => {
-  const result = await request('EXPORT_CSV');
-  document.getElementById('export-status').textContent = result?.ok ? `CSV download started (${result.rows} eligible rows).` : `CSV export failed: ${result?.error || 'unknown error'}`;
+  const includeUnverified = document.getElementById('include-unverified').checked;
+  const result = await request('EXPORT_CSV', { includeUnverified });
+  document.getElementById('export-status').textContent = result?.ok ? `CSV download started (${result.rows} eligible rows${includeUnverified ? ', unverified included' : ''}).` : `CSV export failed: ${result?.error || 'unknown error'}`;
 });
 document.getElementById('export-json').addEventListener('click', async () => {
   const result = await request('EXPORT_JSON');

@@ -19,8 +19,4 @@
       check();
     });
   };
-
-  MTK.sendResponse = function sendResponse(sendResponse, payload) {
-    try { sendResponse(payload); } catch (_) { /* the receiver may have closed */ }
-  };
 })();
