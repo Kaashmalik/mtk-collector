@@ -1,5 +1,24 @@
 'use strict';
 
+function compare(a, b) {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) { const c = compare(a[i], b[i]); if (c) return c; }
+    return a.length - b.length;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+const IDBKeyRange = {
+  lowerBound: (lower, lowerOpen = false) => ({ lower, lowerOpen }),
+  upperBound: (upper, upperOpen = false) => ({ upper, upperOpen })
+};
+const indexedValue = (value, keyPath) => Array.isArray(keyPath) ? keyPath.map((key) => value[key]) : value[keyPath];
+function inRange(value, range) {
+  if (range == null) return true;
+  if (typeof range !== 'object') return compare(value, range) === 0;
+  if ('lower' in range && (compare(value, range.lower) < 0 || (range.lowerOpen && compare(value, range.lower) === 0))) return false;
+  if ('upper' in range && (compare(value, range.upper) > 0 || (range.upperOpen && compare(value, range.upper) === 0))) return false;
+  return true;
+}
 function requestFor(operation, transaction) {
   const request = { result: undefined, error: null, onsuccess: null, onerror: null };
   transaction?._begin();
@@ -53,8 +72,8 @@ function makeObjectStore(backing, transaction) {
             if (transaction?._aborted) return;
             if (!entries) {
               entries = [...backing.data.entries()]
-                .filter(([, value]) => !indexKey || range == null || value[indexKey] === range)
-                .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+                .filter(([key, value]) => inRange(indexKey ? indexedValue(value, indexKey) : key, range))
+                .sort(([a, av], [b, bv]) => (indexKey ? compare(indexedValue(av, indexKey), indexedValue(bv, indexKey)) : 0) || compare(a, b));
               position = direction === 'prev' ? entries.length : 0;
             }
             if ((direction === 'prev' && position <= 0) || (direction !== 'prev' && position >= entries.length)) {
@@ -66,9 +85,11 @@ function makeObjectStore(backing, transaction) {
             const [key, value] = entries[position];
             if (direction !== 'prev') position += 1;
             request.result = {
-              key,
+              key: indexKey ? indexedValue(value, indexKey) : key,
+              primaryKey: key,
               value: structuredClone(value),
               delete() { return requestFor(() => backing.data.delete(key), transaction); },
+              update(next) { return requestFor(() => backing.data.set(key, structuredClone(next)), transaction); },
               continue() { step(); }
             };
             request.onsuccess?.({ target: request });
@@ -194,4 +215,4 @@ function createIndexedDB() {
   };
 }
 
-module.exports = { createIndexedDB };
+module.exports = { createIndexedDB, IDBKeyRange };

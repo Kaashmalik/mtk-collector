@@ -116,13 +116,44 @@ No npm packages are required. Run from the repository root:
 node --test
 ```
 
-Current checked result: **154 passed, 0 failed** on Node v24.19.0. Suites cover safety, durable execution, enrichment, catalog/campaigns, CRM receipts, organic Search and approved-list imports. Phase 7 adds fail-closed source approvals, approved-only mapping, visible CSV errors and durable review-bound, atomic/idempotent confirmation. Passing tests do not establish live Google parser accuracy or live collection results.
+Current checked result: **166 passed, 0 failed** on Node v24.19.0. Suites cover safety, durable execution, enrichment, catalog/campaigns, CRM receipts, organic Search, approved-list imports and cursor-based dashboard paging. Passing tests do not establish live Google parser accuracy or live collection results.
+
+### Optional native-browser fixture smoke
+
+`scripts/browser-smoke.cjs` uses `playwright-core` (optional development-only dependency)
+and an installed Chrome executable. Install the dependency in a temporary directory,
+set `PLAYWRIGHT_MODULE` to its module path, then run `node scripts/browser-smoke.cjs`.
+Set `CHROME_PATH` if Chrome is not at the standard Windows location. The script uses
+a fresh headless profile and localhost fixtures, never your personal browser profile,
+Google or the CRM.
+
+Checked on Chrome **159.0.8154.59**: native v6→v7 IndexedDB migration, 10,000 seeded
+leads with 100-row pages, non-overlapping cursors, location filtering, keyboard
+drawer/focus return, saved filters, theme switching, native-DOM organic parsing
+(synthetic fixture), and native reviewed-import receipt/replay. Latest recorded
+first-page-after-open p95: **59.9 ms** over 20 samples (10,001 rows after the
+import check). This is a local fixture measurement, not a field-pilot result.
+
+### New source and dashboard controls
+
+- Organic Search: explicitly enable it under **Optional sources**, then choose it
+  as the manual query source. Snippet observations remain unverified and review-first.
+- Approved lists: open **Review and import an approved CSV list**. The registry
+  `config/sources.json` ships empty; no external source has been approved.
+- Dashboard: filters run in the worker; each indexed page returns at most 100 rows.
+  Sparse filters may need additional bounded scan segments. Saved views are local
+  filter templates. Changed data invalidates old cursors and returns to page one.
+- Selection/export: select-all means **this page only**; selections across pages
+  are explicitly counted. Export previews state whether the scope is all stored
+  rows or selected keys, show exclusion reasons, and never bypass DNC. Charts and
+  lead-derived tiles are explicitly page-scoped, not global totals.
 
 ## 📌 Roadmap and known gaps
 
 - ✅ Phases A–E: collection pipeline, robustness (challenge UX, pacing, keep-alive, store performance), dashboard/sidepanel v2, CRM sync + campaigns + compliance unification, packaging and version handshake.
 - ⏳ **Live validation:** real saved-page fixtures beyond the synthetic set, a 40-lead pilot, worker-kill recovery, and country pilots remain pending manual Chrome runs.
-- ⏭️ Optional later: OSM cross-check (Phase 6 option), a second source (deferred by decision), a Sheet mirror of the outbox (dropped unless wanted).
+- ✅ Dated lead-engine plan: extension-side Phases 1–8 implemented; CRM-side receipt persistence, promotion, source administration and referral work remain in mtkcodex.
+- ⏭️ Optional later: OSM cross-check and a Sheet mirror (only if separately approved). Phase 9 live pilots/release/migration rehearsal are not part of this implementation run.
 - Excluded on purpose: proxy/session rotation, social-network scraping, DRAP, login-required pages, any automated challenge solving, and any secret embedded in the extension.
 
 ## ⚖️ License

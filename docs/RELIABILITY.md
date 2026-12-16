@@ -34,6 +34,55 @@ conditions, retention and row attribution remain on staged leads; they are
 unverified, need review and cannot bulk sync. Importing does not imply consent.
 CRM referrals and real-browser import verification remain pending.
 
+Final Phase 8 integration additionally verifies the import receipt/replay against
+native Chrome IndexedDB and tests transaction-abort rollback in Node. Pending
+previews are bounded to five; creating a new preview purges expired/older pending
+files and retains at most 100 receipt summaries for seven days. Receipts contain
+counts/reasons, not the original file rows. The complete file-upload UI and real
+owner-approved sources still need the manual drill.
+
+### Dashboard paging and reconciliation (lead-engine Phase 8)
+
+DB v7 adds compound sort-key/lead-key indexes and backfills old rows in the upgrade
+transaction. Every lead/outbox write transaction increments a durable dataset
+revision. `LIST_LEADS` reads indexed, stable-key pages of at most 100 matches, joining
+only their payload-free outbox badges. It never full-loads leads/outbox. Queries bind
+the cursor to filters, sort, DNC and revision: changed queries or data reject old
+cursors rather than repeating/skipping rows silently. Sparse filters scan at most
+1,000 candidates per request and report partial segments honestly. Counts refer to
+all stored leads; filtered charts/lead-derived tiles refer explicitly to the current
+page. Arbitrary substring/combined filters are bounded scans in index order, not
+claimed to be fully selective database indexes.
+
+Five-second health reconciliation reads the revision and reloads only the visible
+page when needed; the old whole-database 30-second refresh is removed. UI request
+generations discard stale responses, search is debounced, and page controls disable
+while a request is in flight. Source/purpose/campaign/contact/review/delivery/age
+filters can be saved locally as templates. Native Chrome fixture smoke checks
+migration, paging, filtering, keyboard evidence access/Escape/focus return, theme
+switching and a 10k dataset. Screen-reader checks and representative pilot
+measurements remain pending.
+
+The evidence drawer shows values, source URLs/types, time, confidence/rationale,
+conflicts/related branches, score reasons and CRM receipt/reference/revision.
+Only the configured HTTPS (or localhost development) CRM board is linkable; a server
+receipt cannot inject an arbitrary destination. UI icons are original local SVG
+tokens. Focus rings, textual states, reduced motion and both themes are supported.
+Selections are explicitly cross-page; select-all covers only the current page.
+Export previews distinguish all stored rows from selected keys and explain gates.
+Bulk export/its explicit preview still materialise their requested export scope;
+they are user actions, never part of dashboard refresh. Selected export fetches
+only selected keys; row counts no longer count newlines inside CSV cells as rows.
+
+Final integration also tightens Search: unknown markup pauses, direct sponsored
+blocks are filtered, Next must be same-origin/same-query and monotonic, page budgets
+are bounded, and checkpoint-before-navigation interruptions reconcile the open tab
+before parsing. URL-based Search identities cannot collide merely because titles
+match; requested geography stays separate from unknown observed geography. Frozen
+sync items now include bounded additive observation evidence and list lineage.
+Legacy CRM ignores this extra object: a legacy delivery acknowledgement does not
+prove rich evidence persisted; CRM-side fidelity remains pending.
+
 ### Scheduling and liveness (v2, Phases A–F)
 
 The service worker owns the local IndexedDB queue and lead writes, and now owns the

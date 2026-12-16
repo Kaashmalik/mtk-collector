@@ -1,8 +1,8 @@
 'use strict';
 const byId = (id) => document.getElementById(id);
-let previewId = '', csvText = '', sources = [], columns;
+let previewId = '', csvText = '', sources = [], columns, requestSequence = 0;
 const send = (type, details = {}) => chrome.runtime.sendMessage({ type, ...details });
-function invalidate() { previewId = ''; byId('confirm').disabled = true; }
+function invalidate() { requestSequence += 1; previewId = ''; byId('confirm').disabled = true; }
 function sourceChanged() {
   invalidate(); columns = undefined; byId('mapping').replaceChildren();
   const source = sources.find((entry) => entry.id === byId('source').value);
@@ -19,11 +19,15 @@ byId('file').addEventListener('change', async () => {
   const file = byId('file').files[0];
   csvText = '';
   if (!file || file.size > 2_000_000) { byId('status').textContent = 'Select a CSV file under 2 MB.'; return; }
-  csvText = await file.text();
+  const sequence = requestSequence;
+  const text = await file.text();
+  if (sequence === requestSequence) csvText = text;
 });
 byId('preview').addEventListener('click', async () => {
   invalidate();
+  const sequence = requestSequence;
   const result = await send('PREVIEW_IMPORT', { sourceId: byId('source').value, csvText, columns });
+  if (sequence !== requestSequence) return;
   byId('status').textContent = result.ok ? `${result.summary.valid} valid · ${result.summary.duplicates} duplicates · ${result.errors.length} errors. Review all rows before confirming.` : result.reason || result.error;
   if (result.headers && !columns) {
     const source = sources.find((entry) => entry.id === byId('source').value);

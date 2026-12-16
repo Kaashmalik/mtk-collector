@@ -785,7 +785,7 @@ Warnings: parser drift, feed timeout, growing enrichment queue, oldest pending a
 - [ ] Add revision acknowledgements and protected updates. *(Extension-side receipt/revision protocol implemented with Node regressions, see §15.5: per-lead data revisions on the wire, only acknowledged revisions marked sent, stale-revision/protected-field rejections routed to review instead of retry, Retry-After cooldowns manual drains cannot bypass; CRM-side safe-update logic remains pending in mtkcodex.)*
 - [ ] Add organic Search only after parser/safety gates. *(Implemented and covered by Node regressions, see §15.5: `lib/parse-search.js` separates organic results from ads/prohibited/login/unsafe/internal destinations with per-reason drop counts, `/url` unwrap and tracking-param canonicalization; verified Next-cursor paging persists `next_start`/`search_pages` and resumes at the saved cursor; search rides the same durable engine and shares the Google guard with Maps (a block on either lane parks both); rows stage review-first (`needs_review`, snippet evidence only, snippet phones never parsed, never auto-sent to the CRM) and the whole source is off until enabled in the sidepanel. Live Chrome validation of the parser against today's real result markup — and periodic re-validation — remains pending: the fixtures are hand-built, so selectors need the real-page drill before trusting live runs.)*
 - [ ] Add approved list imports and CRM referrals without prohibited scraping. *(Extension list pipeline implemented and Node-tested; no sources approved by default. Owner licensing approvals, real-browser import drill and CRM referral flow remain pending.)*
-- [ ] Prove dashboard scale/accessibility and correct exports.
+- [ ] Prove dashboard scale/accessibility and correct exports. *(Extension Phase 8 implemented: bounded indexed paging, saved filter templates, evidence/conflict drawer, explicit export scopes and local accessible icon tokens. Native Chrome fixture checks passed on 10k seeded leads, including v6→v7 migration and keyboard/theme smoke; broader screen-reader/contrast audit and representative field-pilot measurements remain pending, see §15.5.)*
 - [ ] Complete measured pilots and migration/rollback rehearsal.
 - [ ] Obtain separate approval for implementation, live runs, release, commit/push and deployment.
 
@@ -1019,6 +1019,54 @@ purpose, retention, row lineage and per-field evidence, remain unverified and
 excluded from bulk sync; no consent or outreach permission is inferred.
 `node --test`: **154 passed, 0 failed** (5 Phase 7 acceptance tests).
 CRM referral relationships/history remain pending in mtkcodex (untouched).
+
+**16 December 2026 — extension-side Phase 8 (dashboard/scale and final integration).**
+DB v7 backfills compound sort/lead-key indexes without dropping old data.
+`LIST_LEADS` now reads at most 100 matches from indexed cursors and joins only
+their payload-free outbox badges; the 10k acceptance test forbids full lead/outbox
+loads. Cursors bind filters/sort/DNC and a transactionally advanced dataset revision,
+so data/query changes cannot silently repeat or skip pages. Combined/sparse filters
+scan at most 1,000 candidates per request and expose partial scan segments honestly;
+they are not misrepresented as selective indexes. Debounced filters, response
+generation checks, and revision reconciliation replace the 30-second whole-store
+refresh. Page-derived charts/tiles are labeled; global counts remain index counts.
+Saved views are bounded local filter templates, covering source/offering/purpose/
+campaign/location/age/contact/DNC/review/delivery. Campaign, enrichment, delivery and
+health tabs show bounded summaries; queue editing remains in the sidepanel.
+
+The drawer exposes evidence values/URLs/types/time/confidence/rationale, score
+reasons, branch conflicts and CRM receipt/reference/revision, with keyboard opening,
+Escape/focus return and an inert background. Safe CRM navigation uses only the
+configured board origin. Original bundled SVG tokens, visible focus, textual
+statuses, reduced motion and light/dark themes replace unnamed icon-only actions.
+Export previews disclose all-stored versus explicit-selected scope and exclusion
+reasons; select-all covers the page, hidden selections remain explicitly counted,
+selected export reads selected keys, and multiline CSV cells no longer inflate
+reported row counts.
+
+Final source-integration regressions caught and corrected Search drift incorrectly
+finishing as empty, title-only identity collisions and the checkpoint-before-
+navigation recovery window. Search now records source page/query and requested
+geography separately from unverified observed geography, rejects direct sponsored
+blocks and unsafe/nonmonotonic Next cursors, and enforces a page budget. The manual
+queue UI explicitly selects Maps versus opt-in Search. List imports gained rollback
+coverage, bounded preview/receipt retention and stale-response protection. Frozen
+sync snapshots carry bounded additive observation evidence/import attribution;
+the existing CRM ignores these extra fields, so legacy receipts still do not prove
+rich evidence persistence. No mtkcodex files were modified.
+
+`node --test`: **166 passed, 0 failed** (7 Phase 8 acceptance tests, 4 additional
+Search integration regressions and 1 import rollback regression). Optional
+`scripts/browser-smoke.cjs` passed in headless Chrome **159.0.8154.59**, isolated
+profile/localhost: native v6→v7 migration, 10,000 seeded leads with 100-row paging,
+non-overlapping cursors, location filter, keyboard drawer/focus return, saved view,
+themes/reduced motion, synthetic organic fixture in native DOM, and native import
+receipt/replay. Latest recorded first-page-after-open p95 **59.9 ms**, max **62.7 ms**
+over 20 samples (10,001 rows after import check). No Google/CRM was contacted and no
+user browser profile was used. This is not MV3 worker-lifecycle or live parser
+validation, a screen-reader/complete WCAG audit, or a representative field pilot.
+Phase 9, live collection/release/deployment, real source approvals and CRM-side work
+remain outside this run.
 
 ## 16. References
 

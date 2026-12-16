@@ -274,9 +274,12 @@ document.getElementById('add-job').addEventListener('click', async () => {
   const keyword = document.getElementById('keyword').value.trim();
   const city = locations.cities.find((entry) => entry.id === citySelect.value);
   if (!keyword || !city) { document.getElementById('queue-status').textContent = 'Enter a keyword and choose a city.'; return; }
-  queuedJob = { keyword, city: city.name, region: city.region, cc: city.country, target: Number(document.getElementById('target').value) || 60 };
-  await request('ADD_JOBS', { jobs: [queuedJob] });
-  document.getElementById('queue-status').textContent = `${keyword} × ${city.name} queued.`;
+  queuedJob = { keyword, city: city.name, region: city.region, cc: city.country,
+    source: document.getElementById('job-source').value, target: Number(document.getElementById('target').value) || 60 };
+  const result = await request('ADD_JOBS', { jobs: [queuedJob] });
+  document.getElementById('queue-status').textContent = result?.skipped
+    ? 'Source disabled — enable Organic Search under Optional sources first.'
+    : result?.ok ? `${keyword} × ${city.name}: ${result.added ? 'queued' : 'already in queue'}.` : `Queue failed: ${result?.error || 'unknown'}`;
   startButton.disabled = false;
   await refresh();
 });

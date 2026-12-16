@@ -19,10 +19,11 @@ const scripts = ['shared.js', 'lib/normalize.js', 'lib/phone-rules.js', 'lib/sel
   'lib/store.js', 'lib/sync.js', 'background.js'];
 function setup() {
   const fake = createChrome();
+  const indexedDB = createIndexedDB();
   const registry = { schema_version: 1, sources: [structuredClone(source)] };
-  const { context } = loadSources(scripts, { fake, globals: { indexedDB: createIndexedDB(),
+  const { context } = loadSources(scripts, { fake, globals: { indexedDB,
     fetch: async () => ({ json: async () => registry }) } });
-  return { fake, registry, context, send: (message) => fake.chrome.runtime.sendMessage(message) };
+  return { fake, registry, indexedDB, context, send: (message) => fake.chrome.runtime.sendMessage(message) };
 }
 test('P7: no list ships approved; invalid, expired and prohibited source approvals fail closed', () => {
   const { context: { MTK } } = setup();
@@ -99,4 +100,14 @@ test('P7: expiry, source edits and kill switch are rechecked at confirm; user ex
   assert.equal((await MTK.Store.getAll('leads')).length, 0);
   await fake.chrome.storage.local.set({ settings: {} });
   assert.equal((await send({ type: 'CONFIRM_IMPORT', previewId: preview.previewId })).ok, false);
+});
+test('P7 integration: an import transaction abort rolls back rows and receipt; retry is safe', async () => {
+  const { fake, indexedDB, context: { MTK }, send } = setup();
+  await fake.chrome.storage.local.set({ settings: { sources: { listImports: true } } });
+  const preview = await send({ type: 'PREVIEW_IMPORT', sourceId: 'reviewed', csvText: 'Name\nBusiness' });
+  indexedDB.failNextCommit(new Error('QuotaExceededError'), 'leads');
+  assert.equal((await send({ type: 'CONFIRM_IMPORT', previewId: preview.previewId })).ok, false);
+  assert.equal((await MTK.Store.getAll('leads')).length, 0);
+  assert.equal((await MTK.Store.getExecution(`import:${preview.previewId}`)).result, undefined);
+  assert.equal((await send({ type: 'CONFIRM_IMPORT', previewId: preview.previewId })).staged, 1);
 });

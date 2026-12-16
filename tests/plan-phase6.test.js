@@ -23,7 +23,7 @@ const fixtureHtml = fs.readFileSync(path.join(root, 'tests/fixtures/google-searc
 // Organic search is OFF unless the human opts in (plan §14.4 kill switch).
 async function setup({ settings = {}, searchStep } = {}) {
   const fake = createChrome();
-  const { context } = loadSources(allScripts, { fake, globals: { indexedDB: createIndexedDB() } });
+  const { context } = loadSources(allScripts, { fake, globals: { indexedDB: createIndexedDB(), MTK_SEARCH_READY_TRIES: 1 } });
   if (searchStep) {
     const calls = [];
     fake.chrome.tabs.sendMessage = async (_tabId, message) => {
@@ -183,4 +183,56 @@ test('P6: paging is the verified Next cursor — a stopped job resumes at its pe
   const resumedTabs = [...fake.state.tabs.values()].map((entry) => entry.url);
   assert.ok(resumedTabs.some((url) => /google\.com\/search/.test(url) && url.includes('start=10')),
     `the resumed search job reopens at the persisted cursor: ${resumedTabs.join(', ')}`);
+});
+
+test('P6 integration: unknown search markup pauses instead of reporting a completed empty job', async () => {
+  const { fake, context } = await setup({ searchStep: () => ({
+    organic: [], no_results: false, next_start: null, drift: ['missing:div.g']
+  }) });
+  await fake.chrome.storage.local.set({ running: true, settings: { sources: { googleSearch: true } },
+    workers: [{ tabId: 1, job_key: 's1', owner: 'w' }] });
+  await context.MTK.Store.saveJob({ job_key: 's1', source: 'google_search', status: 'running',
+    target: 10, keyword: 'pharmacy', city: 'Lahore', cc: 'PK', lease_owner: 'w' });
+  const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/search?q=pharmacy&udm=14' });
+  await new Promise((resolve) => listen(fake)({ type: 'PAGE_READY' }, { tab }, resolve));
+  const job = await context.MTK.Store.getJob('s1');
+  assert.equal(job.status, 'paused');
+  assert.match(job.last_error, /search_not_ready|parser_drift/);
+});
+
+test('P6 integration: same-title businesses on different domains cannot overwrite each other', async () => {
+  const { fake, context } = await setup({ searchStep: () => ({ no_results: false, next_start: null,
+    organic: [{ title: 'Family Pharmacy', url: 'https://one.example/' },
+      { title: 'Family Pharmacy', url: 'https://two.example/' }], drift: [] }) });
+  await fake.chrome.storage.local.set({ running: true, settings: { sources: { googleSearch: true } },
+    workers: [{ tabId: 1, job_key: 's1', owner: 'w' }] });
+  await context.MTK.Store.saveJob({ job_key: 's1', source: 'google_search', status: 'running',
+    target: 10, keyword: 'pharmacy', city: 'Lahore', cc: 'PK', lease_owner: 'w' });
+  const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/search?q=pharmacy&udm=14' });
+  await new Promise((resolve) => listen(fake)({ type: 'PAGE_READY' }, { tab }, resolve));
+  const leads = await context.MTK.Store.getAll('leads');
+  assert.equal(leads.length, 2);
+  assert.ok(leads.every((lead) => lead.source_link && lead.query.keyword && lead.requested_geography));
+});
+test('P6 integration: checkpoint-before-navigation interruption reconciles the tab before parsing', async () => {
+  const { fake, context, searchCalls } = await setup({ searchStep: () => ({ organic: [], no_results: true }) });
+  await fake.chrome.storage.local.set({ running: true, settings: { sources: { googleSearch: true } },
+    workers: [{ tabId: 1, job_key: 's1', owner: 'w' }] });
+  await context.MTK.Store.saveJob({ job_key: 's1', source: 'google_search', status: 'running',
+    target: 10, keyword: 'pharmacy', city: 'Lahore', cc: 'PK', lease_owner: 'w', next_start: 10 });
+  const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/search?q=pharmacy&udm=14' });
+  await new Promise((resolve) => listen(fake)({ type: 'PAGE_READY' }, { tab }, resolve));
+  assert.equal(searchCalls.length, 0, 'the old page cannot be mistaken for the new cursor');
+  assert.match((await fake.chrome.tabs.get(tab.id)).url, /start=10/);
+  assert.equal((await context.MTK.Store.getJob('s1')).status, 'running');
+});
+test('P6 integration: direct sponsored links and foreign Next destinations cannot become organic work', () => {
+  const { context } = loadSources(['lib/normalize.js', 'lib/compliance.js', 'lib/parse-search.js']);
+  const parsed = context.MTK.parseSearchPage(createDocument(
+    '<div id="search"><div data-text-ad="1"><div class="g"><a href="https://advertiser.example"><h3>Business</h3></a></div></div></div><a id="pnnext" href="https://evil.example/search?q=fixture&amp;start=10">Next</a>'),
+    { url: 'https://www.google.com/search?q=fixture&udm=14' });
+  assert.equal(parsed.organic.length, 0);
+  assert.equal(parsed.dropped.ads, 1);
+  assert.equal(parsed.next_start, null);
+  assert.match(parsed.drift.join(), /next_cursor/);
 });

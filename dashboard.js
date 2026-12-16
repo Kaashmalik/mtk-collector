@@ -4,6 +4,7 @@ const $id = (id) => document.getElementById(id);
 const state = {
   leads: [], dnc: [], filtered: [], outbox: new Map(), page: 1, pageSize: 100,
   selected: new Set(), sort: { key: 'lead_score', dir: -1 },
+  nextCursor: null, cursors: [null], total: 0, revision: null, partial: false, requestSequence: 0,
   events: [], challengeLog: [], guard: {}, counts: {}, running: false, quiet: false,
   drawerLead: null, options: { countries: new Set(), cities: new Set(), categories: new Set() }
 };
@@ -28,6 +29,19 @@ async function loadState() {
   state.outboxSent = snapshot.outbox?.sent ?? 0;
   state.outboxPending = (snapshot.outbox?.pending ?? 0) + (snapshot.outbox?.auth_error ?? 0);
   state.outboxFailed = snapshot.outbox?.failed ?? 0;
+  state.outboxRejected = snapshot.outbox?.rejected ?? 0;
+  state.crmReviewUrl = '';
+  try {
+    const base = new URL(snapshot.settings?.crm?.baseUrl || '');
+    if (!base.username && !base.password && (base.protocol === 'https:' ||
+      (base.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(base.hostname))))
+      state.crmReviewUrl = new URL('/admin/raw-leads', base).href;
+  } catch (_) { /* no configured, safe CRM destination */ }
+  $id('campaign-list').textContent = (snapshot.jobs || []).map((job) =>
+    `${job.keyword} · ${job.city} · ${job.source || 'Maps'} · ${job.status} · ${job.collected}/${job.target} · ${job.last_error || ''}`).join('\n') || 'No campaigns queued.';
+  $id('enrichment-summary').textContent = JSON.stringify(snapshot.enrichment || {}, null, 2);
+  $id('delivery-summary').textContent = JSON.stringify(snapshot.outbox || {}, null, 2);
+  if (state.revision != null && snapshot.dashboardRevision !== state.revision) void loadLeads(true);
   const status = $id('status');
   status.textContent = state.running ? (state.quiet ? 'Paused — outside collection hours' : 'Running') : 'Ready';
   status.className = `status ${state.running ? (state.quiet ? 'paused' : 'running') : 'idle'}`;
@@ -36,15 +50,32 @@ async function loadState() {
   if ($id('view-activity').hidden === false) renderActivity();
 }
 
-async function loadLeads() {
-  const response = await request('LIST_LEADS');
-  if (!response?.ok) return;
+async function loadLeads(reset = false) {
+  if (reset) { state.page = 1; state.cursors = [null]; state.nextCursor = null; }
+  const sequence = ++state.requestSequence;
+  $id('page-prev').disabled = true;
+  $id('page-next').disabled = true;
+  const response = await request('LIST_LEADS', { filters: readFilters(), sort: state.sort, cursor: state.cursors[state.page - 1] });
+  if (sequence !== state.requestSequence) return; // an older filter response cannot replace a newer page
+  if (!response?.ok) {
+    if (/cursor/.test(response?.error || '') && !reset) {
+      $id('table-status').textContent = 'Data changed while paging. Returned to the first page.';
+      return loadLeads(true);
+    }
+    $id('table-status').textContent = `Could not load page: ${response?.error || 'unavailable'}`;
+    return;
+  }
   state.leads = response.leads || [];
+  state.filtered = state.leads;
+  state.nextCursor = response.nextCursor;
+  state.total = response.total;
+  state.revision = response.revision;
+  state.partial = response.partial;
   state.dnc = response.doNotContact || [];
   state.outbox = new Map((response.outbox || []).map((entry) => [entry.lead_key, entry]));
   rebuildOptions();
-  applyFilters();
-  renderTiles(); // tiles mix GET_STATE counts with lead-derived values (panels, enrichment)
+  renderTable(); renderCharts(); renderTiles();
+  if (response.partial) $id('table-status').textContent = 'Partial scan: this bounded segment has few or no matches. Next continues the search.';
 }
 
 function rebuildOptions() {
@@ -55,58 +86,32 @@ function rebuildOptions() {
   ];
   for (const [select, seen, pick] of fills) {
     for (const lead of state.leads) { const value = pick(lead); if (value) seen.add(value); }
-    const current = select.value;
-    select.replaceChildren(...[...seen].sort().map((value) => new Option(value, value)));
-    select.value = [...seen].has(current) ? current : '';
+    const list = $id(`${select.id}-values`);
+    list.replaceChildren(...[...seen].sort().slice(0, 300).map((value) => new Option(value, value)));
   }
 }
 
 // --- filtering and sorting --------------------------------------------------------
+function readFilters() {
+  const filters = {};
+  for (const key of ['search', 'country', 'city', 'tier', 'freshness', 'category', 'source',
+    'delivery', 'offering', 'purpose', 'campaign', 'ageDays']) filters[key] = $id(`f-${key}`).value.trim();
+  for (const key of ['phone', 'website', 'review']) filters[key] = $id(`f-${key}`).checked;
+  filters.hideDnc = $id('f-dnc').checked;
+  return filters;
+}
 function applyFilters() {
-  const search = $id('f-search').value.trim().toLowerCase();
-  const country = $id('f-country').value;
-  const city = $id('f-city').value;
-  const tier = $id('f-tier').value;
-  const freshness = $id('f-freshness').value;
-  const category = $id('f-category').value;
-  const wantPhone = $id('f-phone').checked;
-  const wantWebsite = $id('f-website').checked;
-  const hideDnc = $id('f-dnc').checked;
-  state.filtered = state.leads.filter((lead) => {
-    if (country && (lead.country_code || lead.country) !== country) return false;
-    if (city && lead.city !== city) return false;
-    if (tier && (lead.lead_tier || '—') !== tier) return false;
-    if (freshness && lead.freshness !== freshness) return false;
-    if (category && lead.category !== category) return false;
-    if (wantPhone && !(lead.phone_e164 || lead.phone)) return false;
-    if (wantWebsite && !(lead.website || lead.has_website === 'yes')) return false;
-    if (hideDnc && dncHit(lead)) return false;
-    if (search) {
-      const haystack = `${lead.name || ''} ${lead.phone || ''} ${lead.phone_e164 || ''} ${lead.address || ''} ${lead.category || ''} ${lead.city || ''}`.toLowerCase();
-      if (!haystack.includes(search)) return false;
-    }
-    return true;
-  });
-  sortFiltered();
-  const maxPage = Math.max(1, Math.ceil(state.filtered.length / state.pageSize));
-  state.page = Math.min(state.page, maxPage);
-  renderTable();
-  renderCharts();
+  state.selected.clear();
+  $id('table-status').textContent = '';
+  void loadLeads(true);
 }
 
 function sortFiltered() {
   const { key, dir } = state.sort;
-  state.filtered.sort((a, b) => {
-    const av = a[key]; const bv = b[key];
-    if (av == null && bv == null) return 0;
-    if (av == null) return 1;
-    if (bv == null) return -1;
-    if (typeof av === 'number' || typeof bv === 'number') return (Number(av) - Number(bv)) * dir;
-    return String(av).localeCompare(String(bv)) * dir;
-  });
   for (const th of document.querySelectorAll('th[data-sort]')) {
     th.removeAttribute('data-sorted');
     if (th.dataset.sort === key) th.setAttribute('data-sorted', dir === 1 ? 'asc' : 'desc');
+    th.setAttribute('aria-sort', th.dataset.sort === key ? (dir === 1 ? 'ascending' : 'descending') : 'none');
   }
 }
 
@@ -126,10 +131,11 @@ function renderTiles() {
   const tiles = [
     { label: 'Leads', value: state.counts.leads ?? 0, cls: '' },
     { label: 'With phone', value: state.counts.phones ?? 0, cls: 'good' },
-    { label: 'Leads last hour', value: leadsHour, cls: leadsHour > 0 ? 'good' : '' },
-    { label: 'Panels opened', value: panels, cls: '' },
-    { label: 'Sites enriched', html: `${enriched} <span class="muted">/ ${withSite} sites</span>`, cls: '' },
+    { label: 'Page: seen last hour', value: leadsHour, cls: leadsHour > 0 ? 'good' : '' },
+    { label: 'Page: verified panels', value: panels, cls: '' },
+    { label: 'Page: enriched sites', html: `${enriched} <span class="muted">/ ${withSite} sites</span>`, cls: '' },
     { label: 'CRM synced', value: state.outboxSent ?? 0, cls: (state.outboxPending || state.outboxFailed) ? 'warn' : 'good' },
+    { label: 'CRM rejected — review', value: state.outboxRejected ?? 0, cls: state.outboxRejected ? 'bad' : '' },
     { label: 'Blocks today', value: blocks, cls: blocks > 0 ? 'bad' : 'good' },
     { label: 'Cooldown', value: cooldownLeft ? `${cooldownLeft}m` : '—', cls: cooldownLeft ? 'warn' : '' },
     { label: 'Selector fallbacks', value: fallbacks, cls: fallbacks > 0 ? 'warn' : 'good' }
@@ -151,13 +157,14 @@ function renderTiles() {
 // --- table ------------------------------------------------------------------------
 function renderTable() {
   const start = (state.page - 1) * state.pageSize;
-  const pageRows = state.filtered.slice(start, start + state.pageSize);
+  const pageRows = state.leads;
   const tbody = $id('rows');
   tbody.replaceChildren(...pageRows.map((lead) => {
     const tr = document.createElement('tr');
     tr.dataset.key = lead.lead_key;
     const check = document.createElement('input');
     check.type = 'checkbox';
+    check.setAttribute('aria-label', `Select ${lead.name || 'lead'}`);
     check.checked = state.selected.has(lead.lead_key);
     check.addEventListener('click', (event) => {
       event.stopPropagation();
@@ -166,13 +173,13 @@ function renderTable() {
     });
     const cells = [
       `<td class="check"></td>`,
-      `<td><strong>${esc(lead.name || '—')}</strong>${lead.freshness === 'unverified' ? ' <span class="chip warn">unverified</span>' : ''}${syncChip(lead)}</td>`,
+      `<td><button class="open-evidence" type="button">${esc(lead.name || '—')}</button>${lead.needs_review ? ' <span class="chip warn">needs review</span>' : ''}${lead.freshness === 'unverified' ? ' <span class="chip warn">unverified</span>' : ''}${syncChip(lead)}</td>`,
       `<td>${esc(lead.city || '—')}</td>`,
       `<td>${esc(lead.category || '—')}</td>`,
-      `<td>${lead.lead_score ?? '—'}</td>`,
+      `<td>${esc(lead.lead_score ?? '—')}</td>`,
       `<td><span class="tier ${esc(lead.lead_tier || '')}">${esc(lead.lead_tier || '—')}</span></td>`,
       `<td>${esc(lead.phone_e164 || lead.phone || '—')}</td>`,
-      `<td>${lead.review_count ?? '—'}</td>`,
+      `<td>${esc(lead.review_count ?? '—')}</td>`,
       `<td>${esc(dateText(lead.last_seen))}</td>`,
       `<td></td>`
     ];
@@ -181,19 +188,19 @@ function renderTable() {
     const del = document.createElement('button');
     del.className = 'rowdel';
     del.type = 'button';
-    del.textContent = '✕';
+    del.innerHTML = '<svg class="icon" aria-hidden="true"><use href="icons/ui.svg#close"></use></svg>';
+    del.setAttribute('aria-label', `Delete ${lead.name || 'lead'}`);
     del.title = 'Delete this lead';
     del.addEventListener('click', (event) => { event.stopPropagation(); void deleteLead(lead.lead_key); });
     tr.lastElementChild.append(del);
     tr.addEventListener('click', () => renderDrawer(lead));
+    tr.querySelector('.open-evidence').addEventListener('click', (event) => { event.stopPropagation(); renderDrawer(lead); });
     return tr;
   }));
-  const total = state.filtered.length;
-  $id('table-info').textContent = total === state.leads.length ? `${total} leads` : `${total} of ${state.leads.length} leads`;
-  const maxPage = Math.max(1, Math.ceil(total / state.pageSize));
-  $id('page-info').textContent = total ? `${start + 1}–${Math.min(start + state.pageSize, total)} of ${total}` : 'no matches';
+  $id('table-info').textContent = `${state.total} total stored · ${pageRows.length} matches in this segment · ${state.selected.size} selected across pages`;
+  $id('page-info').textContent = `Segment ${state.page} · ${pageRows.length} rows${state.partial ? ' (partial scan)' : ''}`;
   $id('page-prev').disabled = state.page <= 1;
-  $id('page-next').disabled = state.page >= maxPage;
+  $id('page-next').disabled = !state.nextCursor;
   updateSelectionUi();
 }
 
@@ -213,6 +220,7 @@ function syncChip(lead) {
   if (entry.status === 'sent') return ' <span class="chip">synced</span>';
   if (entry.status === 'auth_error') return ' <span class="chip warn" title="The CRM rejected the capture token">token</span>';
   if (entry.status === 'failed') return ` <span class="chip warn" title="${esc(entry.last_error || 'sync failed, retrying with backoff')}">sync retry</span>`;
+  if (entry.status === 'rejected') return ` <span class="chip warn" title="${esc(entry.last_error || 'CRM rejected')}">rejected — review</span>`;
   return ' <span class="chip warn">CRM queued</span>';
 }
 
@@ -245,7 +253,7 @@ function barChartDay(container) {
       fill: 'currentColor', opacity: count ? 0.85 : 0.15, rx: 2
     }));
     if (count) chart.append(svg('text', { x: index * width + width / 2, y: 102 - height, 'text-anchor': 'middle', 'font-size': 10, fill: 'currentColor' }, String(count)));
-    chart.append(svg('text', { x: index * width + width / 2, y: 122, 'text-anchor': 'middle', 'font-size': 8.5, fill: 'currentColor', opacity: 0.55 }, day.slice(8)));
+    chart.append(svg('text', { x: index * width + width / 2, y: 122, 'text-anchor': 'middle', 'font-size': 8.5, fill: 'currentColor' }, day.slice(8)));
   });
 }
 function hbarChart(container, entries, colorFor = () => 'currentColor') {
@@ -280,6 +288,7 @@ const DRAWER_FIELDS = [
   ['last_verified_at', 'Verified at'], ['lead_key', 'Lead key']
 ];
 function renderDrawer(lead) {
+  if ($id('drawer').hidden) state.drawerReturn = document.activeElement;
   state.drawerLead = lead;
   $id('drawer-name').textContent = lead.name || 'Lead';
   const body = $id('drawer-body');
@@ -292,18 +301,50 @@ function renderDrawer(lead) {
   }
   parts.push(`<dt>Stages</dt><dd>${Object.entries(lead.stages || {}).map(([key, value]) => `<span class="chip ${value === 'done' ? '' : 'warn'}">${esc(key)}: ${esc(value)}</span>`).join(' ') || '—'}</dd>`);
   const outbox = state.outbox.get(lead.lead_key);
-  if (outbox) parts.push(`<dt>CRM sync</dt><dd>${outbox.status === 'sent' ? 'sent' : outbox.status === 'auth_error' ? 'token rejected' : outbox.status === 'failed' ? `retrying (${outbox.attempts}×: ${esc(outbox.last_error || 'failed')})` : 'queued'}${outbox.sent_at ? ` · ${esc(dateText(outbox.sent_at))}` : ''}</dd>`);
+  if (outbox) parts.push(`<dt>CRM sync</dt><dd>${esc(outbox.status)} · ${esc(outbox.last_error || '')}
+    <br>CRM reference: ${esc(outbox.crm_ref || 'not acknowledged')} · CRM revision: ${esc(outbox.crm_revision ?? 'unknown')}
+    <br>Receipt mode: ${esc(outbox.receipts_mode || 'none')}${outbox.sent_at ? ` · ${esc(dateText(outbox.sent_at))}` : ''}</dd>`);
+  for (const key of ['source_kind', 'source_link', 'source_label', 'source_license', 'source_conditions',
+    'source_purpose', 'source_retention', 'import_row', 'snippet', 'snippet_phone', 'requested_geography',
+    'observed_geography', 'place_id', 'cid', 'revision', 'query']) {
+    if (lead[key] != null) parts.push(`<dt>${esc(key)}</dt><dd>${esc(typeof lead[key] === 'object' ? JSON.stringify(lead[key]) : lead[key])}</dd>`);
+  }
   if (Array.isArray(lead.fit_reasons) && lead.fit_reasons.length) parts.push(`<dt>Fit reasons</dt><dd><ul>${lead.fit_reasons.map((reason) => `<li>${esc(reason)}</li>`).join('')}</ul></dd>`);
   parts.push('</dl>');
   const sources = Object.entries(lead.field_sources || {});
   if (sources.length) {
-    parts.push('<h3>Provenance</h3><table class="provenance"><thead><tr><th>Field</th><th>Source</th><th>Conf</th><th>At</th></tr></thead><tbody>');
-    for (const [field, source] of sources) parts.push(`<tr><td>${esc(field)}</td><td>${esc(source?.src || '—')}</td><td>${esc(source?.conf ?? '—')}</td><td>${esc(dateText(source?.at))}</td></tr>`);
+    parts.push('<h3>Evidence (observations, not inferred consent)</h3><table class="provenance"><thead><tr><th>Field / value</th><th>Source / rationale</th><th>Conf</th><th>At</th></tr></thead><tbody>');
+    for (const [field, source] of sources) parts.push(`<tr><td>${esc(field)}: ${esc(source?.v ?? lead[field] ?? '—')}</td><td>${esc(source?.src || '—')}<br>${esc(source?.url || source?.source_url || '')}<br>${esc(source?.rationale || '')}</td><td>${esc(source?.conf ?? '—')}</td><td>${esc(dateText(source?.at))}</td></tr>`);
     parts.push('</tbody></table>');
   }
+  parts.push(`<h3>Identity conflicts and related branches</h3><p>Shared phones/domains do not prove two branches are the same. No automatic merge is offered.</p><pre>${esc(JSON.stringify({ conflicts: lead.conflicts || lead.identity_conflicts || [],
+    related_leads: lead.related_leads || [], aliases: lead.aliases || [] }, null, 2))}</pre>`);
   body.innerHTML = parts.join('');
+  if (state.crmReviewUrl && outbox?.crm_ref) {
+    const link = document.createElement('a');
+    link.href = state.crmReviewUrl; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    link.textContent = 'Open configured CRM review board';
+    body.append(link);
+  }
   $id('drawer').hidden = false;
+  for (const node of document.body.children) if (node !== $id('drawer')) node.inert = true;
+  $id('drawer-close').focus();
 }
+function closeDrawer() {
+  $id('drawer').hidden = true;
+  for (const node of document.body.children) node.inert = false;
+  state.drawerReturn?.focus();
+}
+document.addEventListener('keydown', (event) => {
+  if ($id('drawer').hidden) return;
+  if (event.key === 'Escape') { event.preventDefault(); closeDrawer(); }
+  if (event.key === 'Tab') {
+    const focusable = [...$id('drawer').querySelectorAll('button, a[href], input')];
+    const first = focusable[0], last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  }
+});
 
 // --- activity ------------------------------------------------------------------------
 function renderActivity() {
@@ -336,28 +377,27 @@ async function deleteLead(leadKey) {
   if (response?.ok) {
     state.leads = state.leads.filter((lead) => lead.lead_key !== leadKey);
     state.selected.delete(leadKey);
-    rebuildOptions();
-    applyFilters();
-    if (state.drawerLead?.lead_key === leadKey) $id('drawer').hidden = true;
+    await loadLeads(true);
+    if (state.drawerLead?.lead_key === leadKey) closeDrawer();
   }
 }
 async function exportSelected() {
   const keys = [...state.selected];
   if (!keys.length) return;
   const result = await request('EXPORT_CSV_SELECTED', { leadKeys: keys });
-  window.alert(result?.ok ? `CSV download started (${result.rows} of ${result.requested} selected rows).` : `Export failed: ${result?.error || 'unknown error'}`);
+  $id('table-status').textContent = result?.ok ? `CSV download started (${result.rows} of ${result.requested} selected rows).` : `Export failed: ${result?.error || 'unknown error'}`;
 }
 async function exportAll() {
   const result = await request('EXPORT_CSV');
-  window.alert(result?.ok ? `CSV download started (${result.rows} eligible rows).` : `Export failed: ${result?.error || 'unknown error'}`);
+  $id('table-status').textContent = result?.ok ? `CSV download started (${result.rows} eligible rows).` : `Export failed: ${result?.error || 'unknown error'}`;
 }
 async function sendSelectedToCrm() {
   const keys = [...state.selected];
   if (!keys.length) return;
   const result = await request('QUEUE_SYNC', { leadKeys: keys });
-  window.alert(result?.ok
+  $id('table-status').textContent = result?.ok
     ? `Queued ${result.queued} leads · sent ${result.sent}${result.failed ? ` · ${result.failed} failed (will retry with backoff)` : ''}. They appear in Admin → Raw leads.`
-    : `Send failed: ${result?.error || 'configure the CRM connection in the sidepanel first'}`);
+    : `Send failed: ${result?.error || 'configure the CRM connection in the sidepanel first'}`;
   if (result?.ok) { await loadState(); await loadLeads(); }
 }
 function copyTable() {
@@ -365,6 +405,7 @@ function copyTable() {
   const lines = [headers.join('\t')];
   for (const lead of state.filtered) lines.push(headers.map((key) => String(lead[key] ?? '').replace(/[\t\r\n]/g, ' ')).join('\t'));
   void navigator.clipboard.writeText(lines.join('\n'));
+  $id('table-status').textContent = 'Copied the current page only (not all filtered records).';
 }
 async function copyDiagnostics() {
   const ping = await request('PING');
@@ -389,41 +430,83 @@ async function copyDiagnostics() {
     `Selector fallbacks in recent window: ${state.events.filter((event) => event.type === 'selector_fallback').length}`
   ].join('\n');
   await navigator.clipboard.writeText(text);
-  window.alert('Diagnostics copied to the clipboard.');
+  $id('table-status').textContent = 'Diagnostics copied. Lead-derived breakdowns cover only the current page.';
 }
 
 // --- wiring ------------------------------------------------------------------------
-document.querySelectorAll('th[data-sort]').forEach((th) => th.addEventListener('click', () => {
+document.querySelectorAll('th[data-sort]').forEach((th) => {
+  const button = document.createElement('button'); button.type = 'button'; button.textContent = th.textContent;
+  th.textContent = ''; th.append(button);
+  button.addEventListener('click', () => {
   const key = th.dataset.sort;
   state.sort = { key, dir: state.sort.key === key ? -state.sort.dir : -1 };
   sortFiltered();
-  renderTable();
-}));
-for (const id of ['f-search', 'f-country', 'f-city', 'f-tier', 'f-freshness', 'f-category', 'f-phone', 'f-website', 'f-dnc']) {
+  void loadLeads(true);
+  });
+});
+let searchTimer;
+for (const id of ['f-search', 'f-country', 'f-city', 'f-tier', 'f-freshness', 'f-category', 'f-phone', 'f-website', 'f-dnc',
+  'f-source', 'f-review', 'f-delivery', 'f-offering', 'f-purpose', 'f-campaign', 'f-ageDays']) {
   const events = id === 'f-search' ? ['input'] : ['change'];
-  for (const type of events) $id(id).addEventListener(type, () => { state.page = 1; applyFilters(); });
+  for (const type of events) $id(id).addEventListener(type, () => {
+    clearTimeout(searchTimer);
+    if (id === 'f-search') searchTimer = setTimeout(() => applyFilters(), 250);
+    else applyFilters();
+  });
 }
 $id('check-all').addEventListener('change', (event) => {
   const checked = event.target.checked;
   for (const lead of state.filtered) { if (checked) state.selected.add(lead.lead_key); else state.selected.delete(lead.lead_key); }
   renderTable();
 });
-$id('page-prev').addEventListener('click', () => { state.page = Math.max(1, state.page - 1); renderTable(); });
-$id('page-next').addEventListener('click', () => { state.page += 1; applyFilters(); });
-$id('export-selected').addEventListener('click', () => void exportSelected());
+$id('page-prev').addEventListener('click', () => { state.page = Math.max(1, state.page - 1); void loadLeads(); });
+$id('page-next').addEventListener('click', () => {
+  if (!state.nextCursor) return;
+  state.cursors[state.page] = state.nextCursor; state.page += 1; void loadLeads();
+});
+let pendingExport = null;
+async function previewExport(selected) {
+  const keys = selected ? [...state.selected] : null;
+  const result = await request('PREVIEW_EXPORT', keys ? { leadKeys: keys } : {});
+  if (!result.ok) { $id('table-status').textContent = result.error || 'Export preview failed.'; return; }
+  pendingExport = keys;
+  $id('export-preview-text').textContent = `${result.scope}: ${result.eligible}/${result.requested} eligible. Exclusions (may overlap): ${JSON.stringify(result.excluded)}. Missing: ${result.missing}. Selected export waives freshness/tier, never DNC. Counts are rechecked at download.`;
+  $id('export-preview').hidden = false;
+  $id('export-confirm').focus();
+}
+$id('export-selected').addEventListener('click', () => void previewExport(true));
 $id('send-crm').addEventListener('click', () => void sendSelectedToCrm());
-$id('export-all').addEventListener('click', () => void exportAll());
+$id('export-all').addEventListener('click', () => void previewExport(false));
+$id('export-cancel').addEventListener('click', () => { $id('export-preview').hidden = true; pendingExport = null; });
+$id('export-confirm').addEventListener('click', async () => {
+  $id('export-preview').hidden = true;
+  if (pendingExport) {
+    const result = await request('EXPORT_CSV_SELECTED', { leadKeys: pendingExport });
+    $id('table-status').textContent = result.ok ? `Downloaded ${result.rows}/${result.requested} explicitly selected rows.` : result.error;
+  } else await exportAll();
+  pendingExport = null;
+});
 $id('copy-table').addEventListener('click', copyTable);
 $id('copy-diagnostics').addEventListener('click', () => void copyDiagnostics());
-$id('drawer-close').addEventListener('click', () => { $id('drawer').hidden = true; });
+$id('drawer-close').addEventListener('click', closeDrawer);
 $id('drawer-copy').addEventListener('click', () => { if (state.drawerLead) void navigator.clipboard.writeText(JSON.stringify(state.drawerLead, null, 2)); });
-$id('refresh').addEventListener('click', () => { void loadState(); void loadLeads(); });
+$id('refresh').addEventListener('click', () => { void loadState(); void loadLeads(true); });
 $id('event-filter').addEventListener('change', renderActivity);
 document.querySelectorAll('.tab').forEach((tab) => tab.addEventListener('click', () => {
   document.querySelectorAll('.tab').forEach((entry) => entry.classList.toggle('active', entry === tab));
-  $id('view-leads').hidden = tab.dataset.tab !== 'leads';
-  $id('view-activity').hidden = tab.dataset.tab !== 'activity';
+  document.querySelectorAll('.tab').forEach((entry) => entry.setAttribute('aria-selected', String(entry === tab)));
+  for (const name of ['leads', 'activity', 'campaigns', 'enrichment', 'delivery']) $id(`view-${name}`).hidden = tab.dataset.tab !== name;
   if (tab.dataset.tab === 'activity') { rebuildEventFilter(); renderActivity(); }
+}));
+document.querySelectorAll('.tab').forEach((tab, index) => tab.addEventListener('keydown', (event) => {
+  const tabs = [...document.querySelectorAll('.tab')];
+  let next = index;
+  if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+  else if (event.key === 'ArrowLeft') next = (index + tabs.length - 1) % tabs.length;
+  else if (event.key === 'Home') next = 0;
+  else if (event.key === 'End') next = tabs.length - 1;
+  else return;
+  event.preventDefault(); tabs[next].focus(); tabs[next].click();
 }));
 $id('theme').addEventListener('click', () => {
   const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
@@ -432,7 +515,35 @@ $id('theme').addEventListener('click', () => {
 });
 document.documentElement.dataset.theme = localStorage.getItem('mtk-theme') || 'light';
 
+let savedViews = [];
+async function loadViews() {
+  savedViews = (await request('GET_DASHBOARD_VIEWS')).views || [];
+  $id('saved-view').replaceChildren(new Option('Choose saved view', ''), ...savedViews.map((view, i) => new Option(view.name, String(i))));
+}
+$id('save-view').addEventListener('click', async () => {
+  const result = await request('SAVE_DASHBOARD_VIEW', { name: $id('view-name').value, filters: readFilters(), sort: state.sort });
+  $id('table-status').textContent = result.ok ? 'Filter template saved locally.' : result.error;
+  await loadViews();
+});
+$id('saved-view').addEventListener('change', () => {
+  const view = savedViews[Number($id('saved-view').value)];
+  if (!view || $id('saved-view').value === '') return;
+  for (const node of document.querySelectorAll('.filters input, .filters select')) {
+    if (!node.id.startsWith('f-')) continue;
+    if (node.type === 'checkbox') node.checked = node.id === 'f-dnc'; else node.value = '';
+  }
+  for (const [key, value] of Object.entries(view.filters)) {
+    const node = $id(key === 'hideDnc' ? 'f-dnc' : `f-${key}`);
+    if (!node) continue;
+    if (node.type === 'checkbox') node.checked = value === true;
+    else {
+      if (node.tagName === 'SELECT' && value && ![...node.options].some((o) => o.value === value)) node.add(new Option(value, value));
+      node.value = value;
+    }
+  }
+  state.sort = view.sort; sortFiltered(); applyFilters();
+});
+void loadViews();
 void loadState();
-void loadLeads();
+void loadLeads(true);
 setInterval(() => void loadState(), 5000);
-setInterval(() => void loadLeads(), 30_000);

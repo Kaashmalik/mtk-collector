@@ -862,7 +862,9 @@ if (typeof importScripts === 'function') importScripts(
       if (!(await mayAct(fence.tabId, fence))) return { records: savedRecords, added, collected, fenced: true };
       if (raw.sponsored && !settings.includeSponsored) continue;
       const cardIndex = raw.card_index;
-      const record = { ...raw, country_code: job.cc, city: job.city, region: job.region || '', collected_from_country: settings.collectedFromCountry || '', last_seen: new Date().toISOString(), freshness: 'unverified' };
+      const record = { ...raw, source_kind: 'maps', campaign_id: job.campaign_id || job.job_key,
+        offering_id: job.offering_id || '', purpose: job.purpose || '',
+        country_code: job.cc, city: job.city, region: job.region || '', collected_from_country: settings.collectedFromCountry || '', last_seen: new Date().toISOString(), freshness: 'unverified' };
       delete record.card_index;
       record.confidence = record.phone ? 0.75 : (record.name && record.address ? 0.5 : 0.4);
       // A lone-place result was read from the detail panel, so it keeps panel evidence.
@@ -984,15 +986,24 @@ if (typeof importScripts === 'function') importScripts(
     for (const raw of organicRecords || []) {
       if (!(await mayAct(fence.tabId, fence))) return { records: savedRecords, added, collected, fenced: true };
       if (!raw?.title || !raw?.url) continue;
+      let destination;
+      try {
+        destination = new URL(raw.url);
+        if (!['http:', 'https:'].includes(destination.protocol) || destination.username || destination.password ||
+          MTK.isNeverVisitHost(destination.hostname)) continue;
+      } catch (_) { continue; }
       const now = new Date().toISOString();
       const record = {
         name: raw.title,
         website: raw.url,
         source_kind: 'google_search',
         snippet: raw.snippet || '',
-        city: job.city,
-        region: job.region || '',
-        country_code: job.cc,
+        source_link: (await chromeApi.tabs.get(fence.tabId)).url,
+        query: { keyword: job.keyword, city: job.city, cc: job.cc, start: Number(job.next_start || 0) },
+        requested_geography: { city: job.city, country_code: job.cc },
+        observed_geography: null,
+        campaign_id: job.campaign_id || job.job_key,
+        offering_id: job.offering_id || '', purpose: job.purpose || '',
         collected_from_country: settings.collectedFromCountry || '',
         last_seen: now,
         freshness: 'unverified',
@@ -1002,10 +1013,18 @@ if (typeof importScripts === 'function') importScripts(
       if (raw.snippet_phone) record.snippet_phone = String(raw.snippet_phone).slice(0, 40);
       // The snippet (and any phone-shaped number in it) travels as provenance, so
       // the reviewer sees exactly what the search page said and nothing invented.
-      record.field_sources = { snippet: { v: raw.snippet || '', src: 'google_search_snippet', at: now, conf: 0.4 } };
-      const duplicate = await MTK.Store.findDuplicate(record);
-      if (duplicate) record.lead_key = duplicate.lead_key;
-      else record.lead_key = await MTK.leadKey(record);
+      record.field_sources = {
+        name: { v: raw.title, src: 'google_search_title', url: record.source_link, at: now, conf: 0.4,
+          rationale: 'Search title, not verified first-party identity' },
+        website: { v: raw.url, src: 'google_search_destination', url: record.source_link, at: now, conf: 0.4,
+          rationale: 'Canonical candidate destination; no first-party visit has verified the business' },
+        snippet: { v: raw.snippet || '', src: 'google_search_snippet', url: record.source_link, at: now, conf: 0.4,
+          rationale: 'Lower-confidence result snippet; phone-shaped text is not a verified business phone' }
+      };
+      // Search titles alone cannot identify a business or branch. Keep the
+      // canonical destination identity separate from higher-confidence Maps rows.
+      record.lead_key = `search:${await MTK.sha1(destination.href)}`;
+      record.related_leads = await MTK.Store.findRelated(record);
       const saved = await commitLead(record, fence, true);
       if (!saved) return { records: savedRecords, added, collected, fenced: true };
       collected = saved.collected;
@@ -1051,6 +1070,14 @@ if (typeof importScripts === 'function') importScripts(
         await event('search_source_disabled', { job_key: job.job_key });
         return;
       }
+      // If the worker died between checkpoint and navigation, the old page may
+      // still be open. Reconcile it to the durable cursor before reading again.
+      const actualUrl = new URL((await chromeApi.tabs.get(tabId)).url);
+      if (Number(actualUrl.searchParams.get('start') || 0) !== Number(currentStart || 0)) {
+        if (!(await mayAct(tabId, fence))) return;
+        await chromeApi.tabs.update(tabId, { url: organicSearchUrl({ ...job, next_start: currentStart }), active: false });
+        return;
+      }
       let response = null;
       try {
         response = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'SEARCH_STEP', query: { keyword: job.keyword, city: job.city, cc: job.cc, page: pages + 1, start: currentStart } }));
@@ -1063,7 +1090,8 @@ if (typeof importScripts === 'function') importScripts(
       }
       // A page that is still rendering is never a parse failure — bounded retries,
       // and only then a diagnostic pause (never a fake "no results").
-      if (!response || (!Array.isArray(response.organic) && !response.no_results)) {
+      if (!response || (!Array.isArray(response.organic) && !response.no_results) ||
+        (!response.no_results && !response.organic?.length && response.drift?.length)) {
         notReadyTries += 1;
         if (notReadyTries >= SEARCH_NOT_READY_LIMIT) {
           if (!(await updateOwned(fence, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, last_error: 'search_not_ready' }))) return;
@@ -1084,6 +1112,14 @@ if (typeof importScripts === 'function') importScripts(
         await stop('daily_cap', fence);
         return;
       }
+      pages += 1;
+      if (!(await MTK.Store.saveCheckpointIfOwner(fence, { page: pages, index: (response.organic || []).length }))) return;
+      if (response.drift?.some?.((signal) => /^next_cursor/.test(signal))) {
+        if (!(await updateOwned(fence, { status: 'paused', search_pages: pages, lease_owner: '',
+          lease_expires_at: 0, active_tab_id: tabId, last_error: 'search_pagination_drift' }))) return;
+        await releaseWorker(tabId, fence);
+        return;
+      }
       const target = Number(job.target || 60);
       if (collected >= target) {
         await finishSearchJob(tabId, job, collected, pages, 'search_target_reached', fence, 'partial');
@@ -1091,17 +1127,28 @@ if (typeof importScripts === 'function') importScripts(
       }
       const nextStart = response.no_results ? null
         : (Number(response.next_start) > 0 ? Number(response.next_start) : null);
+      if (nextStart != null && (!Number.isInteger(nextStart) || nextStart <= Number(currentStart || 0))) {
+        if (!(await updateOwned(fence, { status: 'paused', lease_owner: '', lease_expires_at: 0,
+          active_tab_id: tabId, last_error: 'search_cursor_not_monotonic' }))) return;
+        await releaseWorker(tabId, fence);
+        return;
+      }
       if (nextStart == null || nextStart === currentStart) {
         await finishSearchJob(tabId, job, collected, pages, response.no_results && collected === startedCollected ? 'search_no_results' : 'search_end_of_results', fence);
         return;
       }
+      if (pages >= Math.min(30, Number(job.max_search_pages || 20))) {
+        await finishSearchJob(tabId, job, collected, pages, 'search_page_budget', fence, 'partial');
+        return;
+      }
       currentStart = nextStart;
-      pages += 1;
       // Persist the verified cursor before navigating so a crash between pages
       // resumes honestly instead of re-collecting or skipping results.
-      if (!(await updateOwned(fence, { next_start: currentStart, search_pages: pages, next_action_at: 0 }))) return;
+      const gapMs = typeof MTK.randomGap === 'function' ? MTK.randomGap() : 5000;
+      if (!(await updateOwned(fence, { next_start: currentStart, search_pages: pages,
+        next_action_at: Date.now() + gapMs, lease_expires_at: Date.now() + gapMs + 120_000 }))) return;
       if (!(await stillCurrent(fence))) return;
-      await abortableSleep(typeof MTK.randomGap === 'function' ? MTK.randomGap() : 5000, 400, fence);
+      await abortableSleep(gapMs, 400, fence);
       if (!(await mayAct(tabId, fence))) return;
       await chromeApi.tabs.update(tabId, { url: organicSearchUrl({ ...job, next_start: currentStart }), active: false });
       if (!(await stillCurrent(fence))) return;
@@ -1437,6 +1484,11 @@ if (typeof importScripts === 'function') importScripts(
       if (message.type === 'PING_CONTENT') return sendResponse({ ok: true, alive: true });
       if (message.type === 'GET_STATE') {
         const stored = await chromeApi.storage.local.get(['running', 'stats', 'settings', 'guard', 'workers', 'quiet']);
+        if (typeof MTK.Store.getExecution === 'function') stored.dashboardRevision = (await MTK.Store.getExecution('dashboard_revision'))?.value || 0;
+        if (typeof MTK.Store.countByKey === 'function') {
+          stored.enrichment = Object.fromEntries(await Promise.all(['queued', 'leased', 'done', 'failed', 'skipped', 'cancelled']
+            .map(async (status) => [status, await MTK.Store.countByKey('tasks', 'status', status)])));
+        }
         if (typeof MTK.Store.getStats === 'function') stored.stats = (await MTK.Store.getStats()) || stored.stats;
         // Poll path stays O(log n): index counts and a reverse-cursor tail of events —
         // never getAll on the whole leads/events stores.
@@ -1520,7 +1572,7 @@ if (typeof importScripts === 'function') importScripts(
           findDuplicate: async (lead) => await MTK.Store.getLead(lead.lead_key) || await MTK.Store.findDuplicate(lead) });
         if (!preview.ok) return sendResponse(preview);
         const previewId = crypto.randomUUID();
-        await MTK.Store.restoreRecord('execution', { key: `import:${previewId}`, sourceId: source.id,
+        await MTK.Store.saveImportPreview({ key: `import:${previewId}`, sourceId: source.id,
           sourceFingerprint, rows: preview.rows, expires_at: Date.now() + 30 * 60_000 });
         return sendResponse({ ...preview, previewId });
       }
@@ -1544,12 +1596,33 @@ if (typeof importScripts === 'function') importScripts(
       }
       if (message.type === 'START') return sendResponse(await start(message.jobs || []));
       if (message.type === 'STOP') return sendResponse(await stop());
+      if (message.type === 'PREVIEW_EXPORT') {
+        const selected = Array.isArray(message.leadKeys);
+        const keys = selected ? [...new Set(message.leadKeys.map(String))].slice(0, 5000) : null;
+        const [leads, local, industries, scoring] = await Promise.all([
+          selected ? Promise.all(keys.map((key) => MTK.Store.getLead(key))) : MTK.Store.getAll('leads'),
+          chromeApi.storage.local.get(['settings']), getConfig('config/industries.json', 'industries'), getConfig('config/scoring.json', 'scoring')]);
+        let eligible = 0, missing = 0;
+        const excluded = {};
+        for (const raw of leads) {
+          if (!raw) { missing += 1; continue; }
+          const lead = MTK.scoreLead(raw, industries, scoring);
+          const reasons = MTK.exportReasons(lead, local.settings?.doNotContact || [],
+            { selected, includeUnverified: Boolean(message.includeUnverified) });
+          if (!reasons.length) eligible += 1;
+          for (const reason of reasons) excluded[reason] = (excluded[reason] || 0) + 1;
+        }
+        return sendResponse({ ok: true, scope: selected ? 'explicit selected keys (including other pages)' : 'all stored leads, not the active filters',
+          requested: leads.length, eligible, missing, excluded });
+      }
       if (message.type === 'EXPORT_CSV') {
         const [leads, local, industries, scoring] = await Promise.all([MTK.Store.getAll('leads'), chromeApi.storage.local.get(['settings']), getConfig('config/industries.json', 'industries'), getConfig('config/scoring.json', 'scoring')]);
         const content = MTK.toCsv(leads, { doNotContact: local.settings?.doNotContact || [], industries, scoringConfig: scoring, includeUnverified: Boolean(message.includeUnverified) });
         const filename = `mtk-collector/leads-${new Date().toISOString().slice(0, 10)}.csv`;
         const result = await downloadFile(filename, 'text/csv;charset=utf-8', content);
-        return sendResponse({ ok: Boolean(result?.ok), filename, rows: Math.max(0, content.trimEnd().split(/\r?\n/).length - 1), error: result?.error || '' });
+        const rows = leads.filter((raw) => !MTK.exportReasons(MTK.scoreLead(raw, industries, scoring),
+          local.settings?.doNotContact || [], { includeUnverified: Boolean(message.includeUnverified) }).length).length;
+        return sendResponse({ ok: Boolean(result?.ok), filename, rows, error: result?.error || '' });
       }
       if (message.type === 'EXPORT_JSON') {
         const backup = await makeBackup();
@@ -1591,20 +1664,21 @@ if (typeof importScripts === 'function') importScripts(
         return sendResponse({ ok: true, queued, ...drained });
       }
       if (message.type === 'LIST_LEADS') {
-        // Dashboard bulk load: one-shot snapshot the page filters/renders locally.
-        const [leads, outbox, local] = await Promise.all([MTK.Store.getAll('leads'), MTK.Store.getAll('outbox'), chromeApi.storage.local.get(['settings'])]);
-        return sendResponse({
-          ok: true, leads,
-          // Per-lead sync badges; payload is dropped — the dashboard only needs status.
-          // Receipt fields let the board show CRM truth: rejection reasons, review flags
-          // and the CRM's own row reference/revision (plan §9.3).
-          outbox: outbox.map(({ lead_key, status, attempts, last_error, sent_at, next_attempt_at,
-            needs_review, crm_ref, crm_revision, receipts_mode, server_cooldown_until }) =>
-            ({ lead_key, status, attempts, last_error, sent_at, next_attempt_at,
-              needs_review: needs_review || false, crm_ref: crm_ref || '', crm_revision: crm_revision ?? null,
-              receipts_mode: receipts_mode || '', server_cooldown_until: Number(server_cooldown_until || 0) })),
-          doNotContact: local.settings?.doNotContact || []
-        });
+        const local = await chromeApi.storage.local.get(['settings']);
+        const dnc = local.settings?.doNotContact || [];
+        return sendResponse({ ...(await MTK.Store.getLeadPage({ filters: message.filters, sort: message.sort,
+          cursor: message.cursor, dnc })), doNotContact: dnc });
+      }
+      if (['GET_DASHBOARD_VIEWS', 'SAVE_DASHBOARD_VIEW'].includes(message.type)) {
+        const local = await chromeApi.storage.local.get(['dashboardViews']);
+        let views = Array.isArray(local.dashboardViews) ? local.dashboardViews.slice(0, 20) : [];
+        if (message.type === 'SAVE_DASHBOARD_VIEW') {
+          const name = String(message.name || '').trim().slice(0, 80);
+          if (!name) return sendResponse({ ok: false, error: 'missing_view_name' });
+          views = [...views.filter((view) => view.name !== name), { name, ...MTK.pageQuery(message) }].slice(-20);
+          await chromeApi.storage.local.set({ dashboardViews: views });
+        }
+        return sendResponse({ ok: true, views });
       }
       if (message.type === 'DELETE_LEAD') {
         if (!message.leadKey) return sendResponse({ ok: false, error: 'missing_lead_key' });
@@ -1613,12 +1687,15 @@ if (typeof importScripts === 'function') importScripts(
         return sendResponse({ ok: true });
       }
       if (message.type === 'EXPORT_CSV_SELECTED') {
-        const [leads, local, industries, scoring] = await Promise.all([MTK.Store.getAll('leads'), chromeApi.storage.local.get(['settings']), getConfig('config/industries.json', 'industries'), getConfig('config/scoring.json', 'scoring')]);
         const keys = new Set((message.leadKeys || []).map(String));
+        const [records, local, industries, scoring] = await Promise.all([Promise.all([...keys].map((key) => MTK.Store.getLead(key))),
+          chromeApi.storage.local.get(['settings']), getConfig('config/industries.json', 'industries'), getConfig('config/scoring.json', 'scoring')]);
+        const leads = records.filter(Boolean);
         const content = MTK.toCsv(leads, { doNotContact: local.settings?.doNotContact || [], industries, scoringConfig: scoring, selectedKeys: keys });
         const filename = `mtk-collector/leads-selected-${new Date().toISOString().slice(0, 10)}.csv`;
         const result = await downloadFile(filename, 'text/csv;charset=utf-8', content);
-        return sendResponse({ ok: Boolean(result?.ok), filename, rows: Math.max(0, content.trimEnd().split(/\r?\n/).length - 1), requested: keys.size, error: result?.error || '' });
+        const rows = leads.filter((lead) => !MTK.dncMatch(lead, local.settings?.doNotContact || [])).length;
+        return sendResponse({ ok: Boolean(result?.ok), filename, rows, requested: keys.size, error: result?.error || '' });
       }
       if (message.type === 'RESTORE_BACKUP') return sendResponse(await restoreBackup(message.backup));
       if (message.type === 'RESUME_AFTER_HUMAN') return sendResponse(await resumeAfterHuman());

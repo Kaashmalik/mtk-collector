@@ -13,7 +13,8 @@
       <p><span id="status" class="status">Loading…</span> · <span id="counts-line"></span></p>
     </div>
     <div class="actions">
-      <button id="refresh" type="button">Refresh</button>
+      <button id="refresh" type="button"><svg class="icon" aria-hidden="true"><use href="icons/ui.svg#refresh"></use></svg> Refresh</button>
+      <a href="imports.html">Approved list import</a>
       <button id="copy-diagnostics" type="button">Copy diagnostics</button>
       <button id="theme" type="button">Theme</button>
     </div>
@@ -22,40 +23,57 @@
   <section id="tiles" class="tiles" aria-label="Health overview"></section>
 
   <nav class="tabs" role="tablist">
-    <button class="tab active" data-tab="leads" type="button" role="tab">Leads</button>
-    <button class="tab" data-tab="activity" type="button" role="tab">Activity</button>
+    <button class="tab" data-tab="campaigns" type="button" role="tab" aria-controls="view-campaigns" aria-selected="false">Campaigns</button>
+    <button class="tab active" data-tab="leads" type="button" role="tab" aria-controls="view-leads" aria-selected="true">Leads</button>
+    <button class="tab" data-tab="enrichment" type="button" role="tab" aria-controls="view-enrichment" aria-selected="false">Enrichment</button>
+    <button class="tab" data-tab="delivery" type="button" role="tab" aria-controls="view-delivery" aria-selected="false">CRM delivery</button>
+    <button class="tab" data-tab="activity" type="button" role="tab" aria-controls="view-activity" aria-selected="false">Activity / health</button>
   </nav>
 
   <main id="view-leads" class="view">
     <section class="charts" aria-label="Charts">
-      <div class="chart-card"><h3>Leads per day (14d)</h3><div id="chart-leads-day" class="chart"></div></div>
-      <div class="chart-card"><h3>Score tiers</h3><div id="chart-tiers" class="chart"></div></div>
-      <div class="chart-card"><h3>Top categories</h3><div id="chart-industries" class="chart"></div></div>
+      <div class="chart-card"><h3>Current page: seen per day (14d)</h3><div id="chart-leads-day" class="chart"></div></div>
+      <div class="chart-card"><h3>Current page: score tiers</h3><div id="chart-tiers" class="chart"></div></div>
+      <div class="chart-card"><h3>Current page: categories</h3><div id="chart-industries" class="chart"></div></div>
     </section>
     <section class="filters" aria-label="Filters">
       <label>Search <input id="f-search" type="search" placeholder="name, phone, address, category…"></label>
-      <label>Country <select id="f-country"><option value="">All</option></select></label>
-      <label>City <select id="f-city"><option value="">All</option></select></label>
+      <label>Country code <input id="f-country" list="f-country-values" placeholder="All"><datalist id="f-country-values"></datalist></label>
+      <label>City <input id="f-city" list="f-city-values" placeholder="All"><datalist id="f-city-values"></datalist></label>
       <label>Tier <select id="f-tier"><option value="">All</option><option>A</option><option>B</option><option>C</option><option>—</option></select></label>
       <label>Freshness <select id="f-freshness"><option value="">All</option><option value="fresh">Fresh</option><option value="recent">Recent</option><option value="unverified">Unverified</option></select></label>
-      <label>Category <select id="f-category"><option value="">All</option></select></label>
+      <label>Category <input id="f-category" list="f-category-values" placeholder="All"><datalist id="f-category-values"></datalist></label>
+      <label>Source <select id="f-source"><option value="">All</option><option value="google_search">Organic Search</option><option value="approved_list">Approved list</option><option value="maps">Maps</option></select></label>
+      <label>Delivery <select id="f-delivery"><option value="">All</option><option value="not_queued">Not queued</option><option value="pending">Pending</option><option value="sent">Acknowledged</option><option value="failed">Retrying</option><option value="auth_error">Token error</option><option value="rejected">Rejected — review</option></select></label>
+      <label>Offering ID <input id="f-offering" type="text"></label>
+      <label>Purpose <input id="f-purpose" type="text"></label>
+      <label>Campaign ID <input id="f-campaign" type="text"></label>
+      <label>Observed within days <input id="f-ageDays" type="number" min="1"></label>
+      <label class="checkbox"><input id="f-review" type="checkbox"> Needs review</label>
       <label class="checkbox"><input id="f-phone" type="checkbox"> With phone</label>
       <label class="checkbox"><input id="f-website" type="checkbox"> With website</label>
       <label class="checkbox"><input id="f-dnc" type="checkbox" checked> Hide do-not-contact hits</label>
+    </section>
+    <section class="filters" aria-label="Saved filter templates">
+      <label>Saved view <select id="saved-view"></select></label>
+      <label>View name <input id="view-name" maxlength="80"></label><button id="save-view" type="button">Save current filters</button>
+      <p>Location/category suggestions reflect visited pages. Exact filters apply across the stored database.</p>
     </section>
     <section class="table-card">
       <div class="table-actions">
         <button id="export-all" type="button">Export all (gated)</button>
         <button id="export-selected" type="button" disabled>Export selected</button>
         <button id="send-crm" type="button" class="ghost" disabled>Send to CRM</button>
-        <button id="copy-table" type="button">Copy table</button>
+        <button id="copy-table" type="button">Copy current page</button>
         <span id="table-info" class="muted"></span>
       </div>
+      <p id="table-status" role="status" aria-live="polite"></p>
+      <div id="export-preview" hidden><p id="export-preview-text"></p><button id="export-confirm" type="button">Download this scope</button><button id="export-cancel" type="button">Cancel</button></div>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th class="check"><input id="check-all" type="checkbox" aria-label="Select all filtered"></th>
+              <th class="check"><input id="check-all" type="checkbox" aria-label="Select this page only"></th>
               <th data-sort="name" class="sortable">Name</th>
               <th data-sort="city" class="sortable">City</th>
               <th>Category</th>
@@ -78,7 +96,16 @@
     </section>
   </main>
 
-  <main id="view-activity" class="view" hidden>
+  <section id="view-campaigns" class="view" hidden aria-label="Campaigns">
+    <h2>Campaign progress</h2><p>Bounded to the most recent 100 jobs reported by the worker. Queue editing remains in the sidepanel.</p><pre id="campaign-list"></pre>
+  </section>
+  <section id="view-enrichment" class="view" hidden aria-label="Enrichment">
+    <h2>Durable enrichment tasks</h2><pre id="enrichment-summary"></pre>
+  </section>
+  <section id="view-delivery" class="view" hidden aria-label="CRM delivery">
+    <h2>CRM delivery receipts</h2><p>Rejected rows need review; HTTP success alone is not a receipt. Use the delivery filter on Leads to inspect row reasons.</p><pre id="delivery-summary"></pre>
+  </section>
+  <section id="view-activity" class="view" hidden>
     <section>
       <h2>Challenge log</h2>
       <p class="muted">Block pages, human solves, and resumes — newest last.</p>
@@ -89,9 +116,9 @@
       <label class="inline">Filter <select id="event-filter"></select></label>
       <div id="event-list" class="log"></div>
     </section>
-  </main>
+  </section>
 
-  <aside id="drawer" class="drawer" hidden>
+  <aside id="drawer" class="drawer" hidden role="dialog" aria-modal="true" aria-labelledby="drawer-name">
     <header class="drawer-head">
       <h2 id="drawer-name">Lead</h2>
       <div class="actions">

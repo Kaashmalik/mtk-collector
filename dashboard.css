@@ -1,7 +1,7 @@
 /* Dashboard theme — same tokens as sidepanel.css, extended for the full-page layout. */
 :root {
   --bg: #f8f9fa; --card: #ffffff; --line: #dadce0; --text: #202124; --muted: #5f6368;
-  --accent: #1a73e8; --accent-soft: #e8f0fe; --amber: #f59e0b; --green: #188038; --red: #d93025;
+  --accent: #155fbe; --accent-soft: #e8f0fe; --amber: #805000; --green: #188038; --red: #b3261e;
 }
 :root[data-theme='dark'] {
   --bg: #101418; --card: #1b2026; --line: #333a42; --text: #e8eaed; --muted: #9aa0a6;
@@ -18,7 +18,17 @@ header.top { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-b
 .status { font-weight: 600; }
 .status.running { color: var(--green); } .status.paused { color: var(--amber); } .status.idle { color: var(--muted); }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
-button { min-height: 34px; padding: 5px 14px; border: 0; border-radius: 6px; color: #fff; background: var(--accent); font: inherit; cursor: pointer; }
+button { min-height: 40px; padding: 5px 14px; border: 0; border-radius: 6px; color: #fff; background: var(--accent); font: inherit; cursor: pointer; }
+:root[data-theme='dark'] button { color: #101418; }
+:root[data-theme='dark'] .tab, :root[data-theme='dark'] .ghost { color: var(--accent); }
+[hidden] { display: none !important; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
+.icon { width: 18px; height: 18px; vertical-align: middle; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+#table-status, #export-preview { padding: 8px 14px; }
+.open-evidence, th button { color: var(--accent); background: transparent; padding: 4px; }
+:root[data-theme='dark'] .open-evidence, :root[data-theme='dark'] th button { color: var(--accent); }
 button:disabled { background: var(--muted); cursor: default; }
 button.ghost { background: transparent; color: var(--accent); border: 1px solid var(--line); }
 button.danger { background: var(--red); }
@@ -63,7 +73,7 @@ tbody tr { cursor: pointer; } tbody tr:hover { background: var(--accent-soft); }
 :root[data-theme='dark'] .tier.C { background: #3d3020; color: #fbbf24; }
 .chip { display: inline-block; padding: 1px 8px; border-radius: 9px; font-size: 11px; background: var(--accent-soft); color: var(--accent); }
 .chip.warn { background: rgba(245, 158, 11, 0.15); color: var(--amber); }
-.rowdel { visibility: hidden; min-height: 24px; padding: 2px 8px; background: transparent; color: var(--red); border: 1px solid var(--line); }
+.rowdel { min-height: 40px; padding: 2px 8px; background: transparent; color: var(--red); border: 1px solid var(--line); }
 tbody tr:hover .rowdel { visibility: visible; }
 .pager { display: flex; gap: 10px; align-items: center; padding: 10px 14px; border-top: 1px solid var(--line); }
 
@@ -81,3 +91,5 @@ tbody tr:hover .rowdel { visibility: visible; }
 .drawer-body .pitch { padding: 8px 10px; border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 4px; margin-bottom: 14px; white-space: pre-wrap; }
 .drawer-body table { font-size: 12px; }
 .provenance th, .provenance td { padding: 3px 6px; }
+.drawer-body td { white-space: normal; overflow-wrap: anywhere; }
+:root[data-theme='dark'] .rowdel { color: var(--red); }
