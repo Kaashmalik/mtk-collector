@@ -8,6 +8,7 @@ if (typeof importScripts === 'function') importScripts(
 
 (() => {
   const ALARM_NAME = 'mtk-collector-tick';
+  const VERSION = '1.0.0'; // keep in sync with manifest.json
   const chromeApi = globalThis.chrome;
   const ownerPrefix = `worker-${Date.now().toString(36)}`;
   let ownerSequence = 0;
@@ -212,7 +213,7 @@ if (typeof importScripts === 'function') importScripts(
   // resend the same row on the CRM side, so the whole flow is idempotent.
   async function crmSettings() {
     const local = await chromeApi.storage.local.get(['settings']);
-    return { baseUrl: local.settings?.crm?.baseUrl || '', token: local.settings?.crm?.token || '', version: '0.2.0' };
+    return { baseUrl: local.settings?.crm?.baseUrl || '', token: local.settings?.crm?.token || '', version: VERSION };
   }
   async function queueForSync(leadKeys) {
     if (!MTK.Sync?.mapsItem) return 0;
@@ -653,7 +654,7 @@ if (typeof importScripts === 'function') importScripts(
   async function handleMessage(message, sender, sendResponse) {
     try {
       if (!message || typeof message.type !== 'string') return sendResponse({ ok: false, error: 'invalid_message' });
-      if (message.type === 'PING') return sendResponse({ ok: true, version: '0.2.0' });
+      if (message.type === 'PING') return sendResponse({ ok: true, version: VERSION });
       // Keep-alive ping from content scripts during active runs: receiving it resets the
       // service-worker idle timer so pacing gaps of 60-120s don't kill the worker mid-run.
       if (message.type === 'PING_CONTENT') return sendResponse({ ok: true, alive: true });

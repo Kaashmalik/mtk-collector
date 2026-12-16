@@ -121,7 +121,7 @@ test('send to CRM queues, batches at 10, marks sent, and resends are no-ops by c
   assert.equal(testResult.email, 'kashif@mtkcodex.tech');
   assert.equal(testResult.latestVersion, '3.7.0');
   assert.equal(fetchLog[0].options.headers.Authorization, 'Bearer mtkc_test');
-  assert.equal(fetchLog[0].options.headers['X-MTK-Capture-Version'], '0.2.0');
+  assert.equal(fetchLog[0].options.headers['X-MTK-Capture-Version'], '1.0.0');
   // 25 leads → three batches of 10/10/5.
   const keys = [];
   for (let index = 0; index < 25; index += 1) {

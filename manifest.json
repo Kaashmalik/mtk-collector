@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MTK Collector",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Browser-only business lead collector with local storage and export.",
   "minimum_chrome_version": "114",
   "permissions": [

@@ -188,8 +188,10 @@ setInterval(() => {
   document.getElementById('crm-test').addEventListener('click', async () => {
     crmStatus.textContent = 'Testing…';
     const result = await request('CRM_TEST');
+    // The CRM reports the collector snapshot it ships; an older CRM that does not know
+    // the collector just confirms who you are.
     crmStatus.textContent = result?.ok
-      ? `Connected as ${result.email} (${result.role}). Extension on the CRM: ${result.latestVersion || 'unknown'}.`
+      ? `Connected as ${result.email} (${result.role}).${result.collectorVersion ? ` Collector on the CRM: ${result.collectorVersion}.` : ''}`
       : `Connection failed: ${result?.error || 'unknown error'}`;
   });
   document.getElementById('crm-sync').addEventListener('click', async () => {

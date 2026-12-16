@@ -3,7 +3,8 @@
 MTK Collector is a fresh browser-only implementation. It adopts only the generic
 scheduler, lease/heartbeat, tab-pool, cooldown, Start/Stop, wait-for-condition,
 place-identifier, pagination, and block-detection concepts from the inspected
-Fudge reliability material. It does not collect user reviews or photos and does
+Fudge reliability material, plus the Eclair-grade pacing and challenge UX
+audited in the v2 plan. It does not collect user reviews or photos and does
 not use Drive, OpenAI, QC, or legacy review-oriented Sheet behavior.
 
 ## Invariants
@@ -13,26 +14,71 @@ not use Drive, OpenAI, QC, or legacy review-oriented Sheet behavior.
 - Record failures and parser drift; never mark a blocked or unparseable job done.
 - A block stops work, applies a 15/30/60/120-minute cooldown, and requires a
   human to resolve the page. Two blocks in one day stop collection for that day.
-- Keep defaults at two tabs, randomized 4–9-second action gaps, and 300 leads/day.
-- Use a separate Chrome profile not signed in to Google. Never bypass blocks.
+- Keep defaults at two tabs, humanized scrolling, 4–9-second panel gaps and
+  5–10-second page gaps, a 60–120-second breather every 25–40 panels, and
+  300 leads/day.
+- Use a separate Chrome profile not signed in to Google. Never bypass blocks;
+  never rotate proxies or sessions to dodge detection.
 
-## Phase 1 implementation notes
+## Implementation notes
 
-The service worker owns the local IndexedDB queue and lead writes. Leads are saved
-before page checkpoints advance; job leases expire after two minutes and receive
-heartbeats while tabs are active. A single block pauses the queue, leaves that page
-open for the human, and applies the escalating cooldown; explicit human confirmation
-is required before resuming. A second block that day stops work for the day.
+### Scheduling and liveness (v2, Phases A–B)
 
-Parser unit tests use synthetic DOM objects because no real saved Google result pages
-were available in this workspace. Phase 1 live acceptance (real-page accuracy, a
-40-lead pilot, worker-kill recovery, and a real block-page fixture) remains pending
-manual Chrome validation. No live result counts are inferred from tests.
+The service worker owns the local IndexedDB queue and lead writes. Leads are
+saved before page checkpoints advance; job leases expire after two minutes and
+receive heartbeats while tabs are active. A single block pauses the queue,
+leaves that page open for the human, and applies the escalating cooldown;
+explicit human confirmation is required before resuming. A second block that
+day stops work for the day.
 
-Phase 2 panel reads are name-verified and capped at eight per page. Website
-fetching is off until the user grants optional HTTPS host access and enables it in
-the side panel. The offscreen parser refuses social, messaging, directory, login,
-and DRAP hosts; it follows same-host HTTPS redirects only, checks robots rules,
+The watcher polls a classified challenge page every 3 seconds and only clears
+it after **two consecutive clean polls**, so a half-solved page never counts as
+solved. Resuming never reloads a page the human already solved. Hidden captcha
+widgets (display:none reCAPTCHA frames) do not count as blocks. A content-script
+keep-alive (`PING_CONTENT`) prevents MV3 idle shutdown mid-run, and every wait
+is abortable, so STOP takes effect within one breath, not after the next
+30-second nap.
+
+### Parsing and enrichment
+
+Parser tests run against saved-page fixtures (`tests/fixtures/`) with a
+selector-engine v2 that records fallback usage as parser-drift telemetry.
+Panel reads are name-verified and capped. Website enrichment is off until the
+user grants optional HTTPS host access and enables it in the side panel. The
+offscreen parser loads the shared never-visit blocklist
+(`lib/compliance.js`, unified with mtk-capture's `businessUrl()` guard) and
+**refuses every visit if that guard is missing** — fail-safe, not
+fail-open. It follows same-host HTTPS redirects only, checks robots rules,
 uses a 15-second timeout, caps each response at 2 MiB, and fetches at most the
-homepage plus two same-host contact pages with at least one second between requests.
-429/403/challenge responses pause the job and require the same human cooldown flow.
+homepage plus two same-host contact pages with at least one second between
+requests. 429/403/challenge responses pause the job and require the same human
+cooldown flow.
+
+### Storage and poll path (DB v4)
+
+IndexedDB holds leads, jobs, checkpoints, events, a `seen` store, and a sync
+`outbox` (v4). The side-panel poll path stays O(log n): counts come from
+indexes (`count`/`count`-with-key on `phone_e164`, `website_domain`, `email`,
+outbox `status`), and recent events come from a reverse-cursor `tail` — never
+`getAll` over whole stores. The events store is trimmed at 5,000 rows on every
+append cursor; the outbox trims at 10,000 the same way.
+
+### CRM sync outbox (Phase D)
+
+Every queued lead carries a **frozen payload snapshot**, so a lead edited
+after queuing never sends different data on retry. `client_ref` (the
+collector's `lead_key`) makes resends no-op upserts on the CRM. Batches are
+≤10 items per request, respecting the CRM's 20/min and 300/day token limits.
+Failures back off exponentially — 5 min doubling to a 12-hour cap, doubled
+again by a 429 — for at most 8 attempts; a 401/403 parks the entry as
+`auth_error` until the human fixes the token, and re-queueing refreshes the
+payload without resetting the attempt ladder. The alarm tick drains due
+entries; "Sync now" forces a drain. Nothing is ever sent anywhere except the
+CRM address the human configured, and only with their personal capture token.
+
+### Validation status
+
+Parser unit tests use saved-page fixtures plus synthetic DOM objects. Live
+acceptance (real-page accuracy on today's Google markup, a 40-lead pilot,
+worker-kill recovery, and a real block-page fixture) remains pending manual
+Chrome validation. No live result counts are inferred from tests.

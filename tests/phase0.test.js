@@ -56,7 +56,11 @@ test('background responds to ping and creates its recurring alarm', async () => 
   const MTK = { createBackup: (data) => data, Store: { async getAll() { return []; } } };
   loadSource('background.js', { fake, globals: { MTK } });
   const response = await fake.chrome.runtime.sendMessage({ type: 'PING' });
-  assert.equal(JSON.stringify(response), JSON.stringify({ ok: true, version: '0.2.0' }));
+  assert.equal(JSON.stringify(response), JSON.stringify({ ok: true, version: '1.0.0' }));
+  // The version handshake: PING, the X-MTK-Capture-Version header the CRM records and
+  // the manifest must all agree, or the CRM shows a stale "collector on the CRM" version.
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.version, response.version, 'manifest version matches the PING handshake');
   assert.equal((await fake.chrome.alarms.getAll())[0].name, 'mtk-collector-tick');
 });
 
