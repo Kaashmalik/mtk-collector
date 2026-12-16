@@ -290,7 +290,9 @@ test('P2 fencing: an expired lease cannot renew or commit work without being rec
   assert.equal(await world.MTK.Store.isJobCurrent(fence), false);
 });
 
-test('P2 fencing: a late website reply after cancellation cannot enrich or checkpoint', async () => {
+// Phase 3 moved website work onto its own queue: discovery checkpoints and finishes the
+// step without waiting, and cancellation now fences the pending website task instead.
+test('P2 fencing: a late website reply after cancellation cannot enrich the lead', async () => {
   const world = engine();
   const tab = await running(world);
   world.fake.state.grantedOrigins.push('https://*/*');
@@ -304,15 +306,15 @@ test('P2 fencing: a late website reply after cancellation cannot enrich or check
     return true;
   });
   world.fake.chrome.tabs.sendMessage = async () => step([{ ...card('a'), website: 'https://business.example/' }]);
-  const scanning = send(world.handler, { type: 'PAGE_READY' }, { tab });
+  await send(world.handler, { type: 'PAGE_READY' }, { tab });
   await entered.promise;
   await send(world.handler, { type: 'CANCEL_JOB', jobKey: 'k' });
   release.resolve();
-  await scanning;
+  await sleep(50);
   const [lead] = await world.MTK.Store.getAll('leads');
   assert.equal(lead.email, undefined);
   assert.equal(lead.freshness, 'unverified');
-  assert.equal(await world.MTK.Store.getCheckpoint('k'), undefined);
+  assert.equal((await world.MTK.Store.getTask('website:pid:ChIJa')).status, 'cancelled');
   assert.equal((await world.MTK.Store.getStats()).daily.leads, 1);
 });
 

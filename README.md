@@ -6,7 +6,7 @@ MTK Collector runs in the user's Chrome profile, stores records locally in Index
 
 > **Project status:** v1.1.0. Phases A–E of the v2 plan ([MTK_COLLECTOR_V2_PLAN.md](MTK_COLLECTOR_V2_PLAN.md)) are implemented, plus the Eclair-verified **Maps feed loop** (v1.1.0): collection drives the real `google.com/maps/search` feed from the service worker — extract before scrolling, scroll the feed container, never the window. Live Chrome pilot validation remains pending manual runs (see *Roadmap*).
 
-The dated [lead-engine upgrade plan](docs/2026-12-16-MTKCODEX-LEAD-ENGINE-PLAN.md#155-implementation-log) now has extension-side Phase 1 correctness/data-safety changes and Phase 2 durable-engine changes (run fencing, per-commit daily cap, restart reconciliation), each with regression tests. Real Chrome acceptance and CRM-side work remain pending; this is not a new release.
+The dated [lead-engine upgrade plan](docs/2026-12-16-MTKCODEX-LEAD-ENGINE-PLAN.md#155-implementation-log) now has extension-side Phase 1 correctness/data-safety changes Phase 2 durable-engine changes (run fencing, per-commit daily cap, restart reconciliation) and Phase 3 enrichment changes (bounded website queue with cache and retries, final-extraction readiness, branch-safe identity), each with regression tests. Real Chrome acceptance and CRM-side work remain pending; this is not a new release.
 
 ## ✨ What it does
 
@@ -116,7 +116,7 @@ No npm packages are required. Run from the repository root:
 node --test
 ```
 
-Current checked result: **117 passed, 0 failed** on Node v24.19.0 (Phase 1 safety regressions and Phase 2 durable-engine regressions — run fencing, atomic lead/counter commits, restart reconciliation, single-flight scheduling; browser-correct fixture tag names, feed-loop termination, challenge flow, pacing, store/outbox, transaction-abort rollback, sync serialization and stale-snapshot protection, export gates, compliance, campaign config, manifest/handshake parity). Passing tests do not establish live Google parser accuracy or live collection results.
+Current checked result: **129 passed, 0 failed** on Node v22.23.5 (Phase 1 safety regressions, Phase 2 durable-engine regressions and Phase 3 enrichment regressions — website queue, cache, backpressure, end-of-list final extraction, stuck-spinner pause, branch-safe identity; Phase 2 also covers run fencing, atomic lead/counter commits, restart reconciliation, single-flight scheduling; browser-correct fixture tag names, feed-loop termination, challenge flow, pacing, store/outbox, transaction-abort rollback, sync serialization and stale-snapshot protection, export gates, compliance, campaign config, manifest/handshake parity). Passing tests do not establish live Google parser accuracy or live collection results.
 
 ## 📌 Roadmap and known gaps
 

@@ -220,6 +220,10 @@ test('a blocked business website is a soft block: it never touches the Google gu
   });
   const listener = fake.chrome.runtime.onMessage.listeners()[0];
   await new Promise((resolve, reject) => { listener({ type: 'PAGE_READY' }, { tab: { id: tab.id } }, resolve); setTimeout(() => reject(new Error('no response')), 2000); });
+  // Website work runs on its own queue after discovery, so wait for it to drain.
+  for (let waited = 0; waited < 2000 && Number((await fake.chrome.storage.local.get(['websiteGuard'])).websiteGuard?.blocks || 0) < 2; waited += 10) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   const stored = await fake.chrome.storage.local.get(['running', 'guard', 'websiteGuard']);
   assert.equal(stored.running, true, 'collection keeps running');
   assert.equal(stored.guard, undefined, 'no Google block was recorded');

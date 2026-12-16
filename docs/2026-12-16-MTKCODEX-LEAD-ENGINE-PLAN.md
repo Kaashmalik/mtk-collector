@@ -779,7 +779,7 @@ Warnings: parser drift, feed timeout, growing enrichment queue, oldest pending a
 - [x] Approve extension Phase 1 scope; reproduce critical collector failures.
 - [ ] Correct browser parsing, download, backup and pending-work safety. *(Extension changes and Node tests implemented; real Chrome acceptance pending, see §15.5.)*
 - [ ] Prove ownership/restart/cancellation recovery. *(Durable engine with run fencing implemented and covered by Node regressions, see §15.5; real-Chrome restart/worker-kill acceptance pending.)*
-- [ ] Separate discovery/enrichment with resource bounds.
+- [ ] Separate discovery/enrichment with resource bounds. *(Website queue, cache, backpressure, readiness and branch-safe identity implemented with Node regressions, see §15.5; dedicated detail tab and real-Chrome slow-site/stuck-spinner drills pending.)*
 - [ ] Approve catalog, keyword packs, source scope and UI terminology.
 - [ ] Preserve structured evidence and client/partner purpose through CRM.
 - [ ] Add revision acknowledgements and protected updates.
@@ -861,6 +861,57 @@ service-worker restarts, genuine IDB transaction interleaving under load, and a
 worker-kill exercise in real Chrome are still required, in addition to the
 Phase 1 offline Chrome items above.
 
+**16 December 2026 — extension-side Phase 3 (enrichment and performance), on
+top of `6909279`.**
+
+Baseline: on `6909279`, `node --test` hung in the Phase 2 quiet-hours test and
+13 later tests were cancelled. Cause: `abortableSleep` called `timer.unref()`,
+which let the Node test runner exit mid-sleep. The `unref()` call is removed (a
+service worker has no use for it). After Phase 3: `node --test` **129 passed,
+0 failed**, including 12 new tests in `tests/plan-phase3.test.js`, all of which
+fail on `6909279`.
+
+What changed:
+
+- **Website queue (§7.3, §8.3).** IndexedDB v6 adds `tasks` and `site_cache`.
+  Discovery only enqueues website work (`queueWebsiteWork`) and moves on; a
+  single-flight drain runs one website task at a time under a lease, so a slow or
+  hung site never stalls the feed. Open tasks are capped (default 200); beyond it
+  the lead's website stage is `deferred` and a `website_backpressure` event is
+  logged. Results are cached per site and rules version (`website-v1`, 7 days for
+  success, 24 h for a final refusal), so branches sharing a site cost one fetch.
+  Transient failures (timeout, fetch/offscreen errors, 5xx) retry with
+  exponential backoff up to 3 attempts; robots/login/prohibited refusals are not
+  retried. Results are applied in one `tasks`+`leads` transaction that checks the
+  lease owner, and a reply that arrives after Stop or a new run is discarded.
+  Stop, cancel and restart reconciliation release or cancel tasks without
+  spending an attempt.
+- **Readiness and completion (§7.4).** The end-of-list marker triggers one final
+  extraction before the job is done (`finish_reason: end_of_list`). "Settled" now
+  also needs an unchanged record signature and no loading spinner. A spinner that
+  never clears pauses the job as `feed_stuck_loading` with a `parser_drift`
+  event. Hitting the step cap (default 300) ends the job as `partial`, not done.
+  Without a feed, the content script confirms a no-results page, or reads a
+  single-place result from its panel; that record keeps its panel evidence and is
+  not opened again.
+- **Branch-safe identity (§8.1).** A shared phone or website alone no longer
+  merges two listings: the names must match closely and the locations must be
+  within 150 m (or the addresses must match). A distinct branch is saved on its
+  own with `related_leads` entries (`shared_phone` / `shared_domain`) as
+  relationship candidates for review.
+
+Existing tests adjusted: the feed-settle test now takes six steps (the first
+unchanged step only sets the signature baseline); the Phase 2 late-website-reply
+test now asserts the queued task is cancelled rather than reading the
+checkpoint; the Phase 1 store test asserts branch-safe phone matching; one
+Phase 4a test waits for the asynchronous website block count.
+
+**Remaining for Phase 3:** the dedicated reusable detail tab (it changes the
+two-tab budget and needs measurement in real Chrome, §15.2), and real-Chrome
+drills for a slow site, a stuck spinner, a no-results search and a single-place
+search. CRM-side display of `related_leads` and website enrichment state belongs
+to the RawLeadsBoard work in mtkcodex.
+
 
 ## 16. References
 
@@ -889,4 +940,4 @@ Chrome offscreen API: https://developer.chrome.com/docs/extensions/reference/api
 
 ---
 
-**Prepared:** 16 December 2026. **Implementation status:** extension Phase 1 and Phase 2 (durable engine) changes and Node regressions implemented locally; browser/CRM gates pending. **Next recommended action:** review the diff and complete offline Chrome acceptance (including restart/worker-kill exercises) before advancing further.
+**Prepared:** 16 December 2026. **Implementation status:** extension Phase 1, Phase 2 (durable engine) and Phase 3 (enrichment queue, readiness, branch-safe identity) changes and Node regressions implemented locally; browser/CRM gates pending. **Next recommended action:** review the diff and complete offline Chrome acceptance (including restart/worker-kill exercises) before advancing further.

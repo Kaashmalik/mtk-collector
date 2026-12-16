@@ -79,8 +79,10 @@ test('the feed loop settles: three steps with no new cards end the job cleanly',
   const { data, calls, MTK } = feedStub([{ job_key: 'k1', keyword: 'pharmacy', city: 'Lahore', cc: 'PK', status: 'running', target: 10, collected: 0, page: 1, lease_owner: 'w' }]);
   const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/maps/search/pharmacy+in+Lahore' });
   await fake.chrome.storage.local.set({ running: true, workers: [{ tabId: tab.id, job_key: 'k1', owner: 'w', nextActionAt: 0 }] });
-  // Steps 1-2 stream new cards; steps 3-5 return the same rendered window with nothing
-  // new while the feed height never changes — the settled-terminator must kick in.
+  // Steps 1-2 stream new cards; steps 3-6 return the same rendered window with nothing
+  // new while the feed height never changes. Settling needs the listing signature to
+  // repeat (Phase 3), so step 3 only sets the baseline and steps 4-6 are the three
+  // settled observations.
   const batches = [
     [record(0, 'ChIJ1', 'Al Noor Pharmacy', '0300 1234567'), record(1, 'ChIJ2', 'Glow Salon', '0301 2345678')],
     [record(0, 'ChIJ3', 'DHA Tailors', '0302 3456789')],
@@ -108,9 +110,9 @@ test('the feed loop settles: three steps with no new cards end the job cleanly',
   assert.equal(done.details.collected, 3);
   assert.equal(data.jobs[0].status, 'done');
   assert.equal(data.jobs[0].collected, 3);
-  assert.equal(data.jobs[0].page, 5, 'the step count is persisted as progress');
-  assert.equal(stepMessages.length, 5, 'extraction ran once per step');
-  assert.equal(scrollMessages.length, 5, 'every step scrolled once — stability is only observable after a scroll');
+  assert.equal(data.jobs[0].page, 6, 'the step count is persisted as progress');
+  assert.equal(stepMessages.length, 6, 'extraction ran once per step');
+  assert.equal(scrollMessages.length, 6, 'every step scrolled once — stability is only observable after a scroll');
   assert.equal((await fake.chrome.storage.local.get(['workers'])).workers.length, 0, 'the worker is released');
   assert.equal(fake.state.tabs.has(tab.id), false, 'the tab is closed');
   const stats = (await fake.chrome.storage.local.get(['stats'])).stats;

@@ -183,6 +183,8 @@ function withDurableStoreStub(MTK) {
   const old = MTK.Store;
   let runtime = '';
   let stats = null;
+  const tasks = new Map();
+  const siteCache = new Map();
   const getJob = async (key) => (await old.getAll('jobs')).find((job) => job.job_key === key);
   const current = async (fence) => {
     const job = await getJob(fence.jobKey);
@@ -238,6 +240,50 @@ function withDurableStoreStub(MTK) {
       stats.jobs += 1;
       return old.updateJob(fence.jobKey, changes);
     },
+    // Phase 3 enrichment queue: an in-memory model of the task/site-cache store methods.
+    async enqueueTask(task, { maxOpen = 200 } = {}) {
+      const existing = tasks.get(task.task_id);
+      if (existing && ['queued', 'leased'].includes(existing.status)) return { queued: false, reason: 'already_queued', task: existing };
+      const open = [...tasks.values()].filter((entry) => ['queued', 'leased'].includes(entry.status)).length;
+      if (open >= maxOpen) return { queued: false, reason: 'backpressure', open };
+      const value = { attempts: 0, due_at: Date.now(), ...task, status: 'queued', lease_owner: '', lease_expires_at: 0, created_at: Date.now() };
+      tasks.set(task.task_id, value);
+      return { queued: true, task: structuredClone(value), open: open + 1 };
+    },
+    async claimNextTask(kind, owner, now = Date.now(), { leaseMs = 90_000 } = {}) {
+      const due = [...tasks.values()].filter((entry) => entry.kind === kind && entry.status === 'queued' && entry.due_at <= now)
+        .sort((a, b) => a.due_at - b.due_at);
+      if (!due.length) return null;
+      Object.assign(due[0], { status: 'leased', lease_owner: owner, lease_expires_at: now + leaseMs });
+      return structuredClone(due[0]);
+    },
+    async finishTask(taskId, owner, changes, leadPatch = null) {
+      const task = tasks.get(taskId);
+      if (!task || task.status !== 'leased' || task.lease_owner !== owner) return null;
+      let lead = null;
+      if (leadPatch) {
+        const existing = (await old.getAll('leads')).find((row) => row.lead_key === task.lead_key);
+        if (existing) lead = await old.saveLead({ ...existing, ...leadPatch, field_sources: { ...(existing.field_sources || {}), ...(leadPatch.field_sources || {}) }, lead_key: existing.lead_key });
+      }
+      Object.assign(task, changes, { lease_owner: '', lease_expires_at: 0 });
+      return { task: structuredClone(task), lead };
+    },
+    async releaseTasks() {
+      let count = 0;
+      for (const task of tasks.values()) if (task.status === 'leased') { Object.assign(task, { status: 'queued', lease_owner: '' }); count += 1; }
+      return count;
+    },
+    async cancelTasksForJob(jobKey) {
+      let count = 0;
+      for (const task of tasks.values()) if (task.job_key === jobKey && ['queued', 'leased'].includes(task.status)) { Object.assign(task, { status: 'cancelled', lease_owner: '' }); count += 1; }
+      return count;
+    },
+    async countOpenTasks() { return [...tasks.values()].filter((entry) => ['queued', 'leased'].includes(entry.status)).length; },
+    async getTask(taskId) { return tasks.has(taskId) ? structuredClone(tasks.get(taskId)) : undefined; },
+    async getLead(leadKey) { return (await old.getAll('leads')).find((row) => row.lead_key === leadKey); },
+    async getSiteCache(site) { return siteCache.get(site); },
+    async putSiteCache(entry) { siteCache.set(entry.site, structuredClone(entry)); return entry.site; },
+    async findRelated() { return []; },
     async endRun(id, reason, blockedJob, blockedTab) {
       if (runtime !== id) return null;
       runtime = '';

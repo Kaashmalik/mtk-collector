@@ -120,7 +120,9 @@ test('IndexedDB store writes leads, monotonic checkpoints, and expiring leases',
   const { context } = loadSources([...core, 'lib/store.js'], { globals: { indexedDB: createIndexedDB() } });
   const saved = await context.MTK.Store.saveLead({ place_id: 'pid-one', name: 'Al Noor', address: 'Main Road', phone_e164: '+923001234567' });
   assert.equal(saved.lead_key, 'pid:pid-one');
-  assert.equal((await context.MTK.Store.findDuplicate({ phone_e164: '+923001234567' })).lead_key, 'pid:pid-one');
+  // A shared phone only joins the same branch (matching name and address, plan §8.1).
+  assert.equal((await context.MTK.Store.findDuplicate({ name: 'Al Noor', address: 'Main Road', phone_e164: '+923001234567' })).lead_key, 'pid:pid-one');
+  assert.equal(await context.MTK.Store.findDuplicate({ name: 'Al Noor', address: 'Canal Bank Road', phone_e164: '+923001234567' }), null);
   await context.MTK.Store.addEvent({ type: 'test_event' });
   assert.equal((await context.MTK.Store.getAll('events'))[0].type, 'test_event');
   await context.MTK.Store.saveCheckpoint('job-one', { page: 4, index: 2 });
@@ -142,7 +144,8 @@ test('background queue insertion is idempotent and does not reset saved progress
     Store: {
       async getAll(name) { return data[name] || []; },
       async saveJob(job) { data.jobs.push(job); return job; },
-      async addEvent(event) { data.events.push(event); }
+      async addEvent(event) { data.events.push(event); },
+      async releaseTasks() { return 0; }
     }
   };
   loadSources(['background.js'], { fake, globals: { MTK } });

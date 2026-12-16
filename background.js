@@ -25,6 +25,10 @@ if (typeof importScripts === 'function') importScripts(
   let stateTail = Promise.resolve();
   let bootReady;
   let reconciled = false;
+  let websiteDrain = null;
+  let websiteAgain = false;
+  let websiteTimer = null;
+  let websiteSequence = 0;
   let industriesPromise;
   let scoringConfigPromise;
   const dailyKey = () => `daily-${new Date().toISOString().slice(0, 10)}`;
@@ -148,7 +152,8 @@ if (typeof importScripts === 'function') importScripts(
         try { current = await (fence ? stillCurrent(fence) : isRunning()); } catch (_) { /* fail closed */ }
         if (!current || elapsed >= ms) { clearInterval(timer); resolve(); return; }
       }, Math.max(25, Math.min(intervalMs, ms || intervalMs)));
-      if (typeof timer.unref === 'function') timer.unref();
+      // No unref(): the sleep always ends (elapsed or fenced), and an unref'd timer lets
+      // Node's test runner exit mid-sleep, cancelling the scan under test.
     });
   }
   // Tab operations race tab drags and window-close gestures (Eclair's tabsCall lesson):
@@ -458,6 +463,7 @@ if (typeof importScripts === 'function') importScripts(
     await event('start', { jobs: jobs.length });
     });
     await drive();
+    scheduleWebsiteDrain(0); // queued enrichment resumes with the run
     return { ok: true };
   }
   async function stop(reason = 'user', expectedFence = null) {
@@ -479,6 +485,9 @@ if (typeof importScripts === 'function') importScripts(
     try { await chromeApi.notifications?.clear?.(CHALLENGE_NOTIFICATION_ID); } catch (_) { /* best effort */ }
     const tabs = new Set([...(local.workers || []).map((worker) => worker.tabId), ...allJobs.map((job) => job.active_tab_id)].filter(Boolean));
     for (const tabId of tabs) await chromeApi.tabs.remove(tabId).catch(() => {});
+    // In-flight website work goes back to the queue unchanged (no attempt burned); its late
+    // reply is discarded because the lease it held is gone.
+    await MTK.Store.releaseTasks(`stopped_${reason}`);
     await event('stop', { reason });
     return { ok: true };
     });
@@ -569,51 +578,154 @@ if (typeof importScripts === 'function') importScripts(
     const guard = await websiteGuardState();
     return Number(guard.blocks || 0) < 3;
   }
-  async function enrichWebsite(record, tabId, job, fence) {
-    const stored = await chromeApi.storage.local.get(['settings']);
-    if (!stored.settings?.websiteEnrichment || !record.website || record.email || record.email_list?.length) return record;
-    if (!await websiteEnrichmentEnabled()) return record;
-    const granted = await chromeApi.permissions.contains({ origins: ['https://*/*'] });
-    if (!granted) { await event('website_permission_missing', { lead_key: record.lead_key }); return record; }
+  // --- Website enrichment queue (plan §7.1/§7.3/§8.3, Phase 3) -------------------------
+  // Discovery never waits on a business website. It enqueues one durable task per lead;
+  // a separate single-flight worker runs ONE task at a time, reuses a per-site cache for
+  // the same rules version, retries only transient failures with backoff, and refuses new
+  // work past a fixed queue depth (backpressure) instead of growing without bound.
+  const WEBSITE_RULES_VERSION = 'website-v1';
+  const WEBSITE_QUEUE_MAX = Number(globalThis.MTK_WEBSITE_QUEUE_MAX ?? 200);
+  const WEBSITE_TIMEOUT_MS = Number(globalThis.MTK_WEBSITE_TIMEOUT_MS ?? 60_000);
+  const WEBSITE_BACKOFF_MS = Number(globalThis.MTK_WEBSITE_BACKOFF_MS ?? 60_000);
+  const WEBSITE_BATCH = 20; // tasks per drain pass before yielding to the event loop
+  const WEBSITE_MAX_ATTEMPTS = 3;
+  const WEBSITE_CACHE_MS = { ok: 7 * 24 * 3600_000, final: 24 * 3600_000 };
+  const TRANSIENT_WEBSITE = /^(timeout|fetch_failed|no_offscreen_response|offscreen_error|http_5\d\d)$/;
+  function siteOf(url) {
     try {
-      await ensureOffscreen();
-      if (!(await mayAct(tabId, fence))) return record;
-      const result = await withTimeout(chromeApi.runtime.sendMessage({ target: 'offscreen', type: 'ENRICH_WEBSITE', website: record.website }), 60_000);
-      if (!(await stillCurrent(fence))) return record;
-      if (result?.blocked) {
-        await recordWebsiteBlock(record);
-        const blocked = { ...record, stages: { ...(record.stages || {}), website: 'blocked' } };
-        await commitLead(blocked, fence);
-        return blocked;
-      }
-      if (!result?.ok) {
-        await event('website_failed', { lead_key: record.lead_key, reason: result?.reason || 'no_offscreen_response' });
-        const failed = { ...record, stages: { ...(record.stages || {}), website: 'failed' } };
-        await commitLead(failed, fence);
-        return failed;
-      }
-      const { ok: _ok, ...websiteData } = result;
-      const now = new Date().toISOString();
-      const enriched = { ...record, ...websiteData, has_online_booking: Boolean(result.booking_providers?.length), booking_provider: result.booking_providers?.[0] || '', last_seen: now, last_verified_at: now, freshness: 'fresh', stages: { ...(record.stages || {}), website: 'done' } };
-      enriched.field_sources = { ...(record.field_sources || {}) };
-      for (const field of ['email', 'email_list', 'whatsapp_link', 'social_links', 'website_alive']) {
-        if (result[field] != null && result[field] !== '' && (!Array.isArray(result[field]) || result[field].length)) enriched.field_sources[field] = { v: result[field], src: 'website', at: now, conf: 0.95 };
-      }
-      enriched.confidence = enriched.phone && enriched.website_alive === 'yes' ? 0.95 : enriched.confidence;
-      await commitLead(enriched, fence);
-      return enriched;
-    } catch (error) {
-      await event('website_failed', { lead_key: record.lead_key, reason: error.message || 'website_stage_error' });
-      return { ...record, stages: { ...(record.stages || {}), website: 'failed' } };
+      const parsed = new URL(url);
+      if (!['https:', 'http:'].includes(parsed.protocol)) return '';
+      return parsed.hostname.toLowerCase().replace(/^www\./, '');
+    } catch (_) { return ''; }
+  }
+  async function queueWebsiteWork(record, job) {
+    if (!record.website || record.email || record.email_list?.length) return { record, queued: false };
+    if (['done', 'blocked', 'failed', 'skipped'].includes(record.stages?.website)) return { record, queued: false };
+    const stored = await chromeApi.storage.local.get(['settings']);
+    if (!stored.settings?.websiteEnrichment || !(await websiteEnrichmentEnabled())) return { record, queued: false };
+    const granted = await chromeApi.permissions.contains({ origins: ['https://*/*'] });
+    if (!granted) { await event('website_permission_missing', { lead_key: record.lead_key }); return { record, queued: false }; }
+    const site = siteOf(record.website);
+    if (!site) return { record, queued: false };
+    const result = await MTK.Store.enqueueTask({ task_id: `website:${record.lead_key}`, kind: 'website',
+      lead_key: record.lead_key, job_key: job.job_key, site, url: record.website }, { maxOpen: WEBSITE_QUEUE_MAX });
+    if (!result.queued && result.reason === 'backpressure') {
+      await event('website_backpressure', { lead_key: record.lead_key, open: result.open });
+      return { record: { ...record, stages: { ...(record.stages || {}), website: 'deferred' } }, queued: false };
     }
+    return { record: { ...record, stages: { ...(record.stages || {}), website: 'queued' } }, queued: result.queued };
+  }
+  function scheduleWebsiteDrain(delayMs = 0) {
+    if (websiteTimer) return;
+    websiteTimer = setTimeout(() => { websiteTimer = null; void drainWebsiteQueue(); }, Math.max(0, delayMs));
+  }
+  function drainWebsiteQueue() {
+    if (restoring) return Promise.resolve();
+    if (websiteDrain) { websiteAgain = true; return websiteDrain; }
+    websiteDrain = (async () => {
+      await bootReady;
+      let more = false;
+      do {
+        websiteAgain = false;
+        more = await drainWebsiteOnce();
+      } while (websiteAgain && !restoring);
+      if (more) scheduleWebsiteDrain(0); // batch full: yield, then continue
+    })().catch((error) => event('website_queue_error', { reason: error.message || 'website_queue_error' }))
+      .finally(() => { websiteDrain = null; });
+    return websiteDrain;
+  }
+  async function websiteMayRun(runId) {
+    const local = await chromeApi.storage.local.get(['running', 'run', 'settings', 'guard']);
+    if (local.running !== true || !runId || local.run?.id !== runId || !local.settings?.websiteEnrichment) return false;
+    if (typeof MTK.withinActiveHours === 'function' && !MTK.withinActiveHours(local.settings?.activeHours)) return false;
+    return websiteEnrichmentEnabled();
+  }
+  // Returns true when a full batch ran and more work may be waiting.
+  async function drainWebsiteOnce() {
+    const runId = (await chromeApi.storage.local.get(['run'])).run?.id || '';
+    for (let processed = 0; processed < WEBSITE_BATCH; processed += 1) {
+      if (!(await websiteMayRun(runId))) return false;
+      const owner = `${ownerPrefix}-web-${++websiteSequence}`;
+      const task = await MTK.Store.claimNextTask('website', owner, Date.now(),
+        { leaseMs: WEBSITE_TIMEOUT_MS + 30_000, maxAttempts: WEBSITE_MAX_ATTEMPTS });
+      if (!task) return false;
+      await runWebsiteTask(task, owner, runId);
+    }
+    return true;
+  }
+  function websitePatch(result, now) {
+    const { ok: _ok, ...websiteData } = result;
+    const patch = { ...websiteData, has_online_booking: Boolean(result.booking_providers?.length),
+      booking_provider: result.booking_providers?.[0] || '', last_seen: now, last_verified_at: now, freshness: 'fresh',
+      stages: { website: 'done' }, field_sources: {} };
+    for (const field of ['email', 'email_list', 'whatsapp_link', 'social_links', 'website_alive']) {
+      if (result[field] != null && result[field] !== '' && (!Array.isArray(result[field]) || result[field].length)) patch.field_sources[field] = { v: result[field], src: 'website', at: now, conf: 0.95 };
+    }
+    return patch;
+  }
+  async function runWebsiteTask(task, owner, runId) {
+    const lead = await MTK.Store.getLead(task.lead_key);
+    if (!lead) { await MTK.Store.finishTask(task.task_id, owner, { status: 'skipped', last_error: 'lead_missing' }); return; }
+    if (lead.email || lead.email_list?.length) { await MTK.Store.finishTask(task.task_id, owner, { status: 'done', last_error: 'already_enriched' }); return; }
+    const cached = await MTK.Store.getSiteCache(task.site);
+    const fresh = cached && cached.rules_version === WEBSITE_RULES_VERSION
+      && Date.now() - Number(cached.fetched_at || 0) < (cached.result?.ok ? WEBSITE_CACHE_MS.ok : WEBSITE_CACHE_MS.final);
+    let result;
+    if (fresh) {
+      result = cached.result;
+      await event('website_cache_hit', { lead_key: task.lead_key, site: task.site });
+    } else {
+      try {
+        await ensureOffscreen();
+        result = await withTimeout(chromeApi.runtime.sendMessage({ target: 'offscreen', type: 'ENRICH_WEBSITE', website: task.url }), WEBSITE_TIMEOUT_MS);
+        if (!result) result = { ok: false, reason: 'no_offscreen_response' };
+      } catch (error) {
+        result = { ok: false, reason: /timeout/i.test(error.message || '') ? 'timeout' : 'offscreen_error' };
+      }
+    }
+    // A late reply after Stop, a cancel or another lease is discarded, not written.
+    if (!(await websiteMayRun(runId))) {
+      if (!fresh && result && !TRANSIENT_WEBSITE.test(result.reason || '')) await cacheWebsiteResult(task.site, result);
+      return;
+    }
+    const now = new Date().toISOString();
+    if (result.ok) {
+      if (!fresh) await cacheWebsiteResult(task.site, result);
+      const applied = await MTK.Store.finishTask(task.task_id, owner, { status: 'done', last_error: '' }, websitePatch(result, now));
+      if (applied?.lead) {
+        const scored = await scoreLead({ ...applied.lead, confidence: applied.lead.phone && applied.lead.website_alive === 'yes' ? 0.95 : applied.lead.confidence });
+        await MTK.Store.saveLead(scored);
+      }
+      return;
+    }
+    const transient = TRANSIENT_WEBSITE.test(result.reason || '') && !result.blocked;
+    const attempts = Number(task.attempts || 0) + 1;
+    if (transient && attempts < WEBSITE_MAX_ATTEMPTS) {
+      const retried = await MTK.Store.finishTask(task.task_id, owner, { status: 'queued', attempts,
+        due_at: Date.now() + WEBSITE_BACKOFF_MS * 2 ** (attempts - 1), last_error: result.reason });
+      if (retried) await event('website_retry', { lead_key: task.lead_key, reason: result.reason, attempts });
+      return;
+    }
+    if (!transient && !fresh) await cacheWebsiteResult(task.site, result);
+    const stage = result.blocked ? 'blocked' : 'failed';
+    const finished = await MTK.Store.finishTask(task.task_id, owner,
+      { status: 'failed', attempts, last_error: transient ? 'retries_exhausted' : (result.reason || stage) },
+      { stages: { website: stage }, last_seen: now });
+    if (!finished) return;
+    if (result.blocked && !fresh) await recordWebsiteBlock({ lead_key: task.lead_key });
+    else await event('website_failed', { lead_key: task.lead_key, reason: result.reason || 'website_failed' });
+  }
+  async function cacheWebsiteResult(site, result) {
+    await MTK.Store.putSiteCache({ site, rules_version: WEBSITE_RULES_VERSION, fetched_at: Date.now(), result });
   }
   // --- Feed collection: Eclair's service-worker-driven loop ---------------------
   // All timing lives in the worker because Chrome throttles in-page timers in
   // background tabs: the tab only acts when told (extract a step, open a panel,
   // scroll once), so the feed keeps streaming even on an unfocused tab.
-  const FEED_STEP_LIMIT = 300; // hard stop even if Maps never settles
+  const FEED_STEP_LIMIT = Number(globalThis.MTK_FEED_STEP_LIMIT ?? 300); // hard stop even if Maps never settles
   const FEED_READY_TRIES = 8; // ~20s for the feed to appear before pausing the job
   const PANELS_PER_STEP = 8;  // panel reads between extraction and the next scroll
+  const FEED_LOADING_LIMIT = 6; // steps of spinner without progress before a diagnostic pause
 
   // Shapes and saves the records from one feed step exactly like the old per-page
   // path: country context, confidence, phone parsing, dedupe, provenance.
@@ -628,7 +740,9 @@ if (typeof importScripts === 'function') importScripts(
       const record = { ...raw, country_code: job.cc, city: job.city, region: job.region || '', collected_from_country: settings.collectedFromCountry || '', last_seen: new Date().toISOString(), freshness: 'unverified' };
       delete record.card_index;
       record.confidence = record.phone ? 0.75 : (record.name && record.address ? 0.5 : 0.4);
-      record.field_sources = Object.fromEntries(['name', 'category', 'rating', 'review_count', 'address', 'phone', 'place_id', 'cid', 'lat', 'lon'].filter((field) => record[field] != null && record[field] !== '').map((field) => [field, { v: record[field], src: 'card', at: record.last_seen, conf: 0.85 }]));
+      // A lone-place result was read from the detail panel, so it keeps panel evidence.
+      record.field_sources = raw.stages?.panel === 'done' && raw.field_sources ? { ...raw.field_sources }
+        : Object.fromEntries(['name', 'category', 'rating', 'review_count', 'address', 'phone', 'place_id', 'cid', 'lat', 'lon'].filter((field) => record[field] != null && record[field] !== '').map((field) => [field, { v: record[field], src: 'card', at: record.last_seen, conf: 0.85 }]));
       if (record.phone) {
         const parsedPhone = MTK.parsePhone(record.phone, job.cc);
         record.phone_e164 = parsedPhone.e164;
@@ -636,7 +750,12 @@ if (typeof importScripts === 'function') importScripts(
       }
       const duplicate = await MTK.Store.findDuplicate(record);
       if (duplicate) record.lead_key = duplicate.lead_key;
-      else record.lead_key = await MTK.leadKey(record);
+      else {
+        record.lead_key = await MTK.leadKey(record);
+        // Another branch sharing this phone/website is a relationship to review, not a merge.
+        const related = typeof MTK.Store.findRelated === 'function' ? await MTK.Store.findRelated(record) : [];
+        if (related.length) record.related_leads = related;
+      }
       const saved = await commitLead(record, fence, true);
       if (!saved) return { records: savedRecords, added, collected, fenced: true };
       collected = saved.collected;
@@ -655,7 +774,7 @@ if (typeof importScripts === 'function') importScripts(
   async function enrichStepPanels(tabId, job, savedRecords, fence) {
     let panelCount = 0;
     for (const entry of savedRecords) {
-      if (panelCount >= PANELS_PER_STEP || !MTK.panelWorthOpening(entry.record)) continue;
+      if (panelCount >= PANELS_PER_STEP || entry.record.stages?.panel === 'done' || !MTK.panelWorthOpening(entry.record)) continue;
       // Stop stays instant mid-run: the sleep is abortable and the loop checks the
       // running flag between panels (records already saved are kept, of course).
       if (!(await mayAct(tabId, fence))) return null;
@@ -707,10 +826,12 @@ if (typeof importScripts === 'function') importScripts(
   }
 
   // Closes out a finished feed job: bookkeeping, stats, worker cleanup, next job.
-  async function finishFeedJob(tabId, job, collected, startedCollected, steps, reason, fence) {
+  // A cap ends a job as 'partial' (continuation possible); a real end of list is 'done'.
+  // finish_reason records which signal ended it (plan §7.4).
+  async function finishFeedJob(tabId, job, collected, startedCollected, steps, reason, fence, status = 'done') {
     if (!(await stillCurrent(fence))) return;
-    const done = await MTK.Store.finishJobIfOwner(fence, { page: steps, feed_steps: steps, status: 'done',
-      lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
+    const done = await MTK.Store.finishJobIfOwner(fence, { page: steps, feed_steps: steps, status, finish_reason: reason,
+      lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: status === 'partial' ? reason : '' });
     if (!done) return;
     await publishStats();
     await releaseWorker(tabId, fence, true);
@@ -726,6 +847,9 @@ if (typeof importScripts === 'function') importScripts(
     let steps = Number(job.feed_steps || 0);
     let stable = 0;
     let lastHeight = 0;
+    let lastSignature = '';
+    let loadingStreak = 0;
+    let finalPass = false;
     let notReadyTries = 0;
     let everCards = false;
     let panelStreak = Number(job.panel_streak || 0);
@@ -781,19 +905,21 @@ if (typeof importScripts === 'function') importScripts(
       const panels = await enrichStepPanels(tabId, job, saved.records, fence);
       if (panels === null) return; // a block paused the job during enrichment
       panelStreak += panels;
+      let websiteQueued = false;
       for (const entry of saved.records) {
         if (!(await mayAct(tabId, fence))) return;
-        const enriched = await enrichWebsite(entry.record, tabId, job, fence);
-        entry.record = enriched;
-        entry.record = await scoreLead(enriched);
+        const queued = await queueWebsiteWork(entry.record, job);
+        websiteQueued ||= queued.queued;
+        entry.record = await scoreLead(queued.record);
         if (!(await commitLead(entry.record, fence))) return;
       }
+      if (websiteQueued) scheduleWebsiteDrain(0);
       steps += 1;
       if (!(await stillCurrent(fence))) return;
       if (!(await MTK.Store.saveCheckpointIfOwner(fence, { page: steps, index: Number(response.cardCount || 0) }))) return;
       const target = Number(job.target || 60);
       if (response.noResults || collected >= target || response.reachedEnd) {
-        await finishFeedJob(tabId, job, collected, startedCollected, steps, collected >= target ? 'target_reached' : (response.noResults ? 'no_results' : 'end_of_list'), fence);
+        await finishFeedJob(tabId, job, collected, startedCollected, steps, collected >= target ? 'target_reached' : (response.noResults ? 'no_results' : response.single ? 'single_place' : 'end_of_list'), fence);
         return;
       }
       if (!(await mayAct(tabId, fence))) return;
@@ -812,21 +938,37 @@ if (typeof importScripts === 'function') importScripts(
       }
       if (!scroll.feedReady) throw new Error('feed_missing');
       if (scroll.reachedEnd) {
-        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'end_of_list', fence);
+        // The last scroll can render the final cards together with the end marker: run
+        // one more extraction before calling the list exhausted (plan §7.4).
+        if (finalPass) {
+          await finishFeedJob(tabId, job, collected, startedCollected, steps, 'end_of_list', fence);
+          return;
+        }
+        finalPass = true;
+      }
+      // Settling needs more than a constant height: the rendered listing keys must be
+      // unchanged, nothing new may have committed, and Maps must not be loading. A feed
+      // that keeps loading without progress is a diagnostic pause, never a completion.
+      const height = Number(scroll.feedHeight || 0);
+      const signature = (response.records || []).map((record) => record.place_id || record.cid || MTK.normText(record.name || '')).join('|');
+      const loading = Boolean(scroll.loading || response.loading);
+      loadingStreak = loading && saved.added === 0 ? loadingStreak + 1 : 0;
+      if (loadingStreak >= FEED_LOADING_LIMIT) {
+        if (!(await updateOwned(fence, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, page: steps, feed_steps: steps, last_error: 'feed_stuck_loading' }))) return;
+        await releaseWorker(tabId, fence);
+        await event('parser_drift', { job_key: job.job_key, card_count: response.cardCount || 0, reason: 'feed_stuck_loading' });
         return;
       }
-      // Three settled scrolls with no new cards and no height change mean Maps is
-      // finished, even when it omits the explicit end-of-list marker.
-      const height = Number(scroll.feedHeight || 0);
-      const settled = saved.added === 0 && height > 0 && height === lastHeight;
+      const settled = !finalPass && !loading && saved.added === 0 && height > 0 && height === lastHeight && signature === lastSignature;
       if (height > 0 && !settled) lastHeight = height;
+      lastSignature = signature;
       stable = settled ? stable + 1 : 0;
       if (stable >= 3) {
         await finishFeedJob(tabId, job, collected, startedCollected, steps, 'feed_settled', fence);
         return;
       }
       if (steps >= FEED_STEP_LIMIT) {
-        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'step_limit', fence);
+        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'step_limit', fence, 'partial');
         return;
       }
       // Persist progress so a worker restart resumes from honest state.
@@ -1039,6 +1181,8 @@ if (typeof importScripts === 'function') importScripts(
         const tabId = Number(job?.active_tab_id || 0);
         const workers = ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.job_key === jobKey);
         const updated = await MTK.Store.updateJob(jobKey, { status: 'cancelled', run_id: '', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: 'cancelled_by_user' });
+        // Cancelled work takes its pending enrichment with it, including in-flight replies.
+        await MTK.Store.cancelTasksForJob(jobKey);
         for (const worker of workers) await releaseWorker(worker.tabId, { jobKey, owner: worker.owner, runId: worker.runId }, true);
         if (tabId && !workers.some((worker) => worker.tabId === tabId)) await chromeApi.tabs.remove(tabId).catch(() => {});
         await event('job_cancelled', { job_key: jobKey });
@@ -1177,6 +1321,7 @@ if (typeof importScripts === 'function') importScripts(
   chromeApi.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === ALARM_NAME) return Promise.all([
       drive().catch((error) => event('drive_failed', { reason: error.message })),
+      drainWebsiteQueue(),
       drainOutbox({}).catch((error) => event('sync_failed', { reason: error.message }))
     ]);
     if (alarm.name === 'mtk-collector-daily-backup') return dailyBackup().catch((error) => event('backup_failed', { reason: error.message }));
@@ -1240,6 +1385,9 @@ if (typeof importScripts === 'function') importScripts(
       if (released && tabId) reapAfterBoot.add(tabId);
       await event('job_reconciled', { job_key: job.job_key });
     }
+    // Website tasks leased by a dead worker go back to the queue without burning an attempt.
+    const releasedTasks = await MTK.Store.releaseTasks('reconciled_after_restart');
+    if (releasedTasks) await event('tasks_reconciled', { count: releasedTasks });
     // Boot is a barrier: no scheduler/readiness mutation can race this reconciliation.
     await mutateWorkers((latest) => [...alive, ...latest.filter((worker) => !workers.some((old) =>
       old.tabId === worker.tabId && old.owner === worker.owner) && !alive.some((entry) => entry.tabId === worker.tabId))]);

@@ -53,6 +53,18 @@
       return rects && rects.length > 0;
     });
   }
+  // Without a feed the page is either still loading, an explicit no-results page, or a
+  // search that jumped straight to one place. The last two are answers, not drift
+  // (plan §7.4): confirm no-results, and hand a lone place to the detail parser.
+  const NO_RESULTS = /no results|did not match any places|no places found|can['’]t find/i;
+  function noFeedOutcome(doc = document, url = location.href) {
+    const bodyText = String(doc.body?.innerText || doc.body?.textContent || '');
+    if (NO_RESULTS.test(bodyText)) return { noResults: true, records: [] };
+    if (typeof MTK.parsePanel !== 'function') return null;
+    const panel = MTK.parsePanel(doc);
+    if (!panel.name || (!/\/maps\/place\//.test(url) && !panel.address && !panel.phone)) return null;
+    return { single: true, records: [{ ...panel, card_index: -1, stages: { panel: 'done' } }] };
+  }
   function scrollFeedStep(feed) {
     if (!feed) return;
     const cards = feed.querySelectorAll?.('div[role="article"]') || [];
@@ -77,6 +89,12 @@
       if (detectBlock()) { sendResponse({ blocked: true }); return false; }
       const feed = feedNode();
       if (!feed) {
+        const outcome = noFeedOutcome();
+        if (outcome) {
+          sendResponse({ ...outcome, blocked: false, drift: false, feedReady: true, cardCount: outcome.records.length,
+            feedHeight: 0, reachedEnd: true, loading: false, selectorHits: {} });
+          return false;
+        }
         sendResponse({ blocked: false, feedReady: false, records: [], cardCount: 0, feedHeight: 0, reachedEnd: false, loading: false });
         return false;
       }
@@ -128,5 +146,5 @@
     try { chrome.runtime.sendMessage({ type: 'PING_CONTENT' }, () => void chrome.runtime.lastError); } catch (_) { /* extension context may be gone */ }
   }, Math.max(100, Number(globalThis.MTK_KEEPALIVE_MS ?? 20_000)));
   if (typeof keepAliveTimer.unref === 'function') keepAliveTimer.unref();
-  globalThis.MTKContent = Object.freeze({ detectBlock, visibleCaptcha, feedNode, feedReachedEnd, feedLoading, scrollFeedStep });
+  globalThis.MTKContent = Object.freeze({ detectBlock, visibleCaptcha, feedNode, feedReachedEnd, feedLoading, scrollFeedStep, noFeedOutcome });
 })();
