@@ -3,7 +3,7 @@
 if (typeof importScripts === 'function') importScripts(
   'lib/normalize.js', 'lib/phone-rules.js', 'lib/selectors.js', 'lib/parse-card.js',
   'lib/dedupe.js', 'lib/queue.js', 'lib/guard.js', 'lib/compliance.js', 'lib/parse-panel.js',
-  'lib/score.js', 'lib/export.js', 'lib/store.js', 'lib/sync.js', 'lib/campaign.js'
+  'lib/score.js', 'lib/export.js', 'lib/store.js', 'lib/sync.js', 'lib/campaign.js', 'lib/parse-list.js'
 );
 
 (() => {
@@ -1495,6 +1495,35 @@ if (typeof importScripts === 'function') importScripts(
           mode: String(message.mode || 'balanced'), maxQueries: Number(message.maxQueries)
         }));
       }
+      if (['LIST_SOURCES', 'PREVIEW_IMPORT', 'CONFIRM_IMPORT'].includes(message.type)) {
+        await bootReady;
+        const registry = await getConfig('config/sources.json', 'sources');
+        if (message.type === 'LIST_SOURCES') return sendResponse({ ok: true, sources:
+          (registry.sources || []).map((source) => ({ ...source, status: MTK.listSourceStatus(source) })) });
+        const local = await chromeApi.storage.local.get(['settings']);
+        if (local.settings?.sources?.listImports !== true) return sendResponse({ ok: false, reason: 'list_imports_disabled' });
+        const prior = message.type === 'CONFIRM_IMPORT'
+          ? await MTK.Store.getExecution(`import:${String(message.previewId || '')}`) : null;
+        const sourceId = prior?.sourceId || message.sourceId;
+        const source = (registry.sources || []).find((entry) => entry.id === sourceId);
+        if (!source) return sendResponse({ ok: false, reason: 'unknown_source' });
+        const status = MTK.listSourceStatus(source);
+        if (status !== 'approved') return sendResponse({ ok: false, reason: `source_${status}` });
+        const sourceFingerprint = JSON.stringify(source);
+        if (message.type === 'CONFIRM_IMPORT') {
+          const result = await MTK.Store.confirmImport(String(message.previewId || ''), sourceFingerprint,
+            Array.isArray(message.skipLines) ? message.skipLines : []);
+          if (result.ok) await publishStats();
+          return sendResponse(result);
+        }
+        const preview = await MTK.buildListPreview({ source, csvText: message.csvText, columns: message.columns,
+          findDuplicate: async (lead) => await MTK.Store.getLead(lead.lead_key) || await MTK.Store.findDuplicate(lead) });
+        if (!preview.ok) return sendResponse(preview);
+        const previewId = crypto.randomUUID();
+        await MTK.Store.restoreRecord('execution', { key: `import:${previewId}`, sourceId: source.id,
+          sourceFingerprint, rows: preview.rows, expires_at: Date.now() + 30 * 60_000 });
+        return sendResponse({ ...preview, previewId });
+      }
       if (message.type === 'ADD_JOBS') {
         await bootReady;
         const local = await chromeApi.storage.local.get(['settings']);
@@ -1553,7 +1582,7 @@ if (typeof importScripts === 'function') importScripts(
         const keys = leads
           // Organic-search staging is review-first (plan §3.3): snippet-level rows —
           // even contactable-looking ones — never hand off to the CRM in bulk.
-          .filter((lead) => !(lead.source_kind === 'google_search' && lead.needs_review))
+          .filter((lead) => !(['google_search', 'approved_list'].includes(lead.source_kind) && lead.needs_review))
           .filter((lead) => (lead.phone_e164 || lead.email) && !(typeof MTK.dncMatch === 'function' && MTK.dncMatch(lead, dnc)))
           .map((lead) => String(lead.lead_key || ''))
           .filter((key) => !rejectedKeys.has(key));
@@ -1617,7 +1646,7 @@ if (typeof importScripts === 'function') importScripts(
   chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.target === 'offscreen') return false;
     const mutation = ['START', 'STOP', 'ADD_JOBS', 'CANCEL_JOB', 'RETRY_JOB', 'RESUME_AFTER_HUMAN',
-      'DELETE_LEAD', 'QUEUE_SYNC', 'SYNC_ALL'].includes(message?.type);
+      'DELETE_LEAD', 'QUEUE_SYNC', 'SYNC_ALL', 'PREVIEW_IMPORT', 'CONFIRM_IMPORT'].includes(message?.type);
     if (mutation) activeMutations += 1;
     void handleMessage(message, sender, sendResponse).finally(() => { if (mutation) activeMutations -= 1; });
     return true;

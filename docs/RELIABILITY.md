@@ -21,6 +21,19 @@ not use Drive, OpenAI, QC, or legacy review-oriented Sheet behavior.
 
 ## Implementation notes
 
+### Approved list files (lead-engine Phase 7)
+
+The bundled source registry ships empty. `imports.html` is an opt-in file-only
+preview/mapping/review flow, never a directory-fetch adapter. Approval is rechecked
+at preview and confirmation; incomplete, expired, suspended or prohibited approvals
+fail closed. Only approved organisational fields map. Row errors remain visible,
+duplicates skip rather than overwrite, and confirmation refers to a durable
+30-minute preview rather than trusting submitted rows. One IndexedDB transaction
+commits staged leads and the replay-safe receipt together. Source/license/purpose,
+conditions, retention and row attribution remain on staged leads; they are
+unverified, need review and cannot bulk sync. Importing does not imply consent.
+CRM referrals and real-browser import verification remain pending.
+
 ### Scheduling and liveness (v2, Phases A–F)
 
 The service worker owns the local IndexedDB queue and lead writes, and now owns the

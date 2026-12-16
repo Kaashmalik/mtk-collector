@@ -46,6 +46,7 @@
     <section aria-labelledby="dnc-heading"><h2 id="dnc-heading">Do-not-contact list</h2><p>Imported locally and applied to CSV export. One email, phone, or business name per line.</p><label>Import list <input id="dnc-file" type="file" accept="text/plain,.txt"></label><p id="dnc-status" aria-live="polite"></p></section>
     <section aria-labelledby="profile-heading"><h2 id="profile-heading">Before starting</h2><p>Use a separate Chrome profile not signed in to Google. If a CAPTCHA, consent wall, or unusual-traffic page appears, collection pauses; resolve it yourself. Do not retry around the block.</p><label>Collection runs from <select id="from-country"></select></label><p class="muted">Recorded on every lead as collected_from_country for provenance.</p></section>
     <section aria-labelledby="hours-heading"><h2 id="hours-heading">Collection window</h2><p>Optional quiet hours: when enabled, collection only runs inside the local time window below.</p><label class="checkbox"><input id="active-hours-enabled" type="checkbox"> Limit collection to these hours</label><label>From <input id="active-start" type="time" value="09:00"> to <input id="active-end" type="time" value="21:00"></label><p id="hours-status" aria-live="polite"></p></section>
+    <section><h2>Approved lists</h2><p><a href="imports.html" target="_blank" rel="noopener">Review and import an approved CSV list</a></p></section>
   </main>
   <script src="sidepanel.js"></script>
 </body>

@@ -116,7 +116,7 @@ No npm packages are required. Run from the repository root:
 node --test
 ```
 
-Current checked result: **149 passed, 0 failed** on Node v24.19.0 (Phase 1 safety regressions, Phase 2 durable-engine regressions, Phase 3 enrichment regressions — website queue, cache, backpressure, end-of-list final extraction, stuck-spinner pause, branch-safe identity; Phase 4 catalog/pack regressions — deterministic bounded suggestions, stale/expired refusals, unsupported-source explanations; Phase 5 CRM-fidelity regressions — versioned envelope, per-item receipts, rejected-row review routing, legacy skipped-row honesty, Retry-After cooldowns; Phase 6 organic-search regressions — ad/prohibited/login/unsafe/internal destination filtering with per-reason counts, redirect unwrap and tracking-param canonicalization, snippet phones kept as evidence only, verified Next-cursor paging with resume-at-cursor, shared Google guard, review-first staging never auto-sent; browser-correct fixture tag names, feed-loop termination, challenge flow, pacing, store/outbox, transaction-abort rollback, sync serialization and stale-snapshot protection, export gates, compliance, campaign config, manifest/handshake parity). Passing tests do not establish live Google parser accuracy or live collection results.
+Current checked result: **154 passed, 0 failed** on Node v24.19.0. Suites cover safety, durable execution, enrichment, catalog/campaigns, CRM receipts, organic Search and approved-list imports. Phase 7 adds fail-closed source approvals, approved-only mapping, visible CSV errors and durable review-bound, atomic/idempotent confirmation. Passing tests do not establish live Google parser accuracy or live collection results.
 
 ## 📌 Roadmap and known gaps
 

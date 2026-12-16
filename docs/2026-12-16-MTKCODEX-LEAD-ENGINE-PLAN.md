@@ -784,7 +784,7 @@ Warnings: parser drift, feed timeout, growing enrichment queue, oldest pending a
 - [ ] Preserve structured evidence and client/partner purpose through CRM. *(Extension-side fidelity implemented with Node regressions — versioned envelope, per-item receipts, rejection/review routing, honest counts, see §15.5; CRM-side persistence, promotion and board work remains pending in mtkcodex.)*
 - [ ] Add revision acknowledgements and protected updates. *(Extension-side receipt/revision protocol implemented with Node regressions, see §15.5: per-lead data revisions on the wire, only acknowledged revisions marked sent, stale-revision/protected-field rejections routed to review instead of retry, Retry-After cooldowns manual drains cannot bypass; CRM-side safe-update logic remains pending in mtkcodex.)*
 - [ ] Add organic Search only after parser/safety gates. *(Implemented and covered by Node regressions, see §15.5: `lib/parse-search.js` separates organic results from ads/prohibited/login/unsafe/internal destinations with per-reason drop counts, `/url` unwrap and tracking-param canonicalization; verified Next-cursor paging persists `next_start`/`search_pages` and resumes at the saved cursor; search rides the same durable engine and shares the Google guard with Maps (a block on either lane parks both); rows stage review-first (`needs_review`, snippet evidence only, snippet phones never parsed, never auto-sent to the CRM) and the whole source is off until enabled in the sidepanel. Live Chrome validation of the parser against today's real result markup — and periodic re-validation — remains pending: the fixtures are hand-built, so selectors need the real-page drill before trusting live runs.)*
-- [ ] Add approved list imports and CRM referrals without prohibited scraping.
+- [ ] Add approved list imports and CRM referrals without prohibited scraping. *(Extension list pipeline implemented and Node-tested; no sources approved by default. Owner licensing approvals, real-browser import drill and CRM referral flow remain pending.)*
 - [ ] Prove dashboard scale/accessibility and correct exports.
 - [ ] Complete measured pilots and migration/rollback rehearsal.
 - [ ] Obtain separate approval for implementation, live runs, release, commit/push and deployment.
@@ -1003,6 +1003,22 @@ against today's live Google markup in real Chrome — and re-validating
 periodically — remains pending before any live run.
 
 
+
+**16 December 2026 — extension-side Phase 7 (approved lists).** Added an empty,
+fail-closed `config/sources.json` registry and `imports.html` review UI (linked from
+the sidepanel). Imports are opt-in; only current, complete approvals with permitted
+domains, fields, license, purpose, retention and approver can preview. CSV parsing
+handles quoted commas/newlines and reports malformed files; approved-only column
+mapping, phone normalization, invalid email/website and row errors remain visible.
+Duplicates are shown and skipped, not merged into existing work. Confirmation
+uses the durable preview in the engine's `execution` store, rechecks the approval
+fingerprint/expiry and kill switch, and atomically commits rows with an idempotent
+receipt. Offline file imports deliberately use a bounded transaction, not a Google
+tab job or a standalone scraping loop. Staged rows retain scope, license conditions,
+purpose, retention, row lineage and per-field evidence, remain unverified and
+excluded from bulk sync; no consent or outreach permission is inferred.
+`node --test`: **154 passed, 0 failed** (5 Phase 7 acceptance tests).
+CRM referral relationships/history remain pending in mtkcodex (untouched).
 
 ## 16. References
 
