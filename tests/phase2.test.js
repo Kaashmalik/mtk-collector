@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { loadSources } = require('./harness');
 
-const scripts = ['lib/normalize.js', 'lib/parse-panel.js', 'lib/parse-website.js'];
+const scripts = ['lib/normalize.js', 'lib/compliance.js', 'lib/parse-panel.js', 'lib/parse-website.js'];
 function textNode(value, attrs = {}) {
   return { textContent: value, innerText: value, getAttribute(name) { return attrs[name] ?? null; } };
 }

@@ -1,4 +1,6 @@
 {
+  "version": 2,
+  "mirror_of": "MTK Codex business-prospect scoring (industries/tiers/competitor cap), mirrored by lib/score.js — the CRM re-checks on capture, this config drives the local preview",
   "competitor_types": ["Software House / IT Services"],
   "competitor_exclusions": [
     "software house", "software company", "software firm", "it company", "it firm", "it services",

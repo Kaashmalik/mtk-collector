@@ -27,7 +27,7 @@ function makeObjectStore(backing) {
       if (!keyPath) throw new Error(`Missing index: ${name}`);
       return {
         get(value) { return requestFor(() => structuredClone([...backing.data.values()].find((entry) => entry[keyPath] === value))); },
-        count() { return requestFor(() => [...backing.data.values()].filter((entry) => entry[keyPath] != null).length); }
+        count(value) { return requestFor(() => [...backing.data.values()].filter((entry) => value === undefined ? entry[keyPath] != null : entry[keyPath] === value).length); }
       };
     },
     get(key) { return requestFor(() => structuredClone(backing.data.get(key))); },

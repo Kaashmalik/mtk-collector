@@ -2,7 +2,8 @@
 
 if (typeof importScripts === 'function') importScripts(
   'lib/normalize.js', 'lib/phone-rules.js', 'lib/selectors.js', 'lib/parse-card.js',
-  'lib/dedupe.js', 'lib/queue.js', 'lib/guard.js', 'lib/parse-panel.js', 'lib/score.js', 'lib/export.js', 'lib/store.js'
+  'lib/dedupe.js', 'lib/queue.js', 'lib/guard.js', 'lib/compliance.js', 'lib/parse-panel.js',
+  'lib/score.js', 'lib/export.js', 'lib/store.js', 'lib/sync.js'
 );
 
 (() => {
@@ -204,6 +205,76 @@ if (typeof importScripts === 'function') importScripts(
   async function state() { return chromeApi.storage.local.get(['running', 'workers', 'settings']); }
   async function event(type, details = {}) {
     try { await MTK.Store.addEvent({ type, details }); } catch (error) { console.error('event write failed', error); }
+  }
+  // --- CRM sync outbox (Phase D1) ---------------------------------------------------
+  // Queue → persist → drain. Entries carry a frozen payload snapshot so a lead edited
+  // after queuing never sends different data on retry; client_ref (lead_key) makes a
+  // resend the same row on the CRM side, so the whole flow is idempotent.
+  async function crmSettings() {
+    const local = await chromeApi.storage.local.get(['settings']);
+    return { baseUrl: local.settings?.crm?.baseUrl || '', token: local.settings?.crm?.token || '', version: '0.2.0' };
+  }
+  async function queueForSync(leadKeys) {
+    if (!MTK.Sync?.mapsItem) return 0;
+    const keys = new Set((leadKeys || []).map(String).filter(Boolean));
+    if (!keys.size) return 0;
+    const leads = await MTK.Store.getAll('leads');
+    let queued = 0;
+    for (const lead of leads) {
+      const key = String(lead.lead_key || '');
+      if (!keys.has(key)) continue;
+      // A re-queue refreshes the payload snapshot but keeps the attempt ladder: a human
+      // hammering "Sync now" must not reset the exponential backoff.
+      const existing = typeof MTK.Store.getOutboxEntry === 'function' ? await MTK.Store.getOutboxEntry(key) : null;
+      await MTK.Store.saveOutboxEntry({ lead_key: key, status: 'pending', attempts: Number(existing?.attempts || 0), next_attempt_at: Number(existing?.next_attempt_at || 0), last_error: existing?.last_error || '', queued_at: Date.now(), sent_at: 0, payload: MTK.Sync.mapsItem(lead) });
+      queued += 1;
+    }
+    if (queued) await event('crm_queued', { queued });
+    return queued;
+  }
+  async function drainOutbox({ force = false } = {}) {
+    if (!MTK.Sync?.sendBatch) return { ok: false, error: 'sync_unavailable', sent: 0, failed: 0 };
+    const crm = await crmSettings();
+    if (!crm.baseUrl || !crm.token) return { ok: false, error: 'not_configured', sent: 0, failed: 0 };
+    const batchSize = Number(MTK.Sync.SYNC_BATCH) || 10;
+    const maxAttempts = Number(MTK.Sync.MAX_ATTEMPTS) || 8;
+    const now = Date.now();
+    const due = (await MTK.Store.getAll('outbox'))
+      .filter((entry) => entry && entry.payload && entry.status !== 'sent' && entry.status !== 'auth_error')
+      .filter((entry) => force || (Number(entry.attempts || 0) < maxAttempts && Number(entry.next_attempt_at || 0) <= now))
+      .sort((a, b) => Number(a.queued_at || 0) - Number(b.queued_at || 0))
+      .slice(0, batchSize * 10);
+    let sent = 0;
+    let failed = 0;
+    for (let index = 0; index < due.length; index += batchSize) {
+      const batch = due.slice(index, index + batchSize);
+      try {
+        const result = await MTK.Sync.sendBatch(crm, batch.map((entry) => entry.payload), 'maps sync');
+        // Inserted and duplicates both mean the CRM holds the row; a resend of the same
+        // lead_key is a no-op upsert either way.
+        for (const entry of batch) await MTK.Store.saveOutboxEntry({ ...entry, status: 'sent', sent_at: Date.now(), last_error: '' });
+        sent += batch.length;
+        await event('crm_sync', { sent: batch.length, inserted: result.inserted, duplicates: result.duplicates });
+      } catch (error) {
+        const authProblem = error?.status === 401 || error?.status === 403;
+        for (const entry of batch) {
+          const attempts = Number(entry.attempts || 0) + 1;
+          const throttled = error?.status === 429;
+          await MTK.Store.saveOutboxEntry({
+            ...entry,
+            status: authProblem ? 'auth_error' : 'failed',
+            attempts,
+            next_attempt_at: Date.now() + (MTK.Sync.backoffMs ? MTK.Sync.backoffMs(attempts, throttled) : 5 * 60_000),
+            last_error: String(error?.message || error).slice(0, 300)
+          });
+        }
+        failed += batch.length;
+        await event('crm_sync_failed', { count: batch.length, http: error?.status || 0, error: String(error?.message || error).slice(0, 300) });
+        // Auth problems (and dead networks) fail every later batch the same way — stop.
+        break;
+      }
+    }
+    return { ok: true, sent, failed };
   }
   function searchUrl(job) {
     const query = `${job.keyword} in ${job.city}`;
@@ -590,16 +661,17 @@ if (typeof importScripts === 'function') importScripts(
         const stored = await chromeApi.storage.local.get(['running', 'stats', 'settings', 'guard', 'workers', 'quiet']);
         // Poll path stays O(log n): index counts and a reverse-cursor tail of events —
         // never getAll on the whole leads/events stores.
-        const [leadCount, phoneCount, websiteCount, emailCount, jobs, events, challengeLog] = await Promise.all([
+        const [leadCount, phoneCount, websiteCount, emailCount, jobs, events, challengeLog, outbox] = await Promise.all([
           typeof MTK.Store.count === 'function' ? MTK.Store.count('leads') : (await MTK.Store.getAll('leads')).length,
           typeof MTK.Store.countIndexed === 'function' ? MTK.Store.countIndexed('leads', 'phone_e164') : 0,
           typeof MTK.Store.countIndexed === 'function' ? MTK.Store.countIndexed('leads', 'website_domain') : 0,
           typeof MTK.Store.countIndexed === 'function' ? MTK.Store.countIndexed('leads', 'email') : 0,
           MTK.Store.getAll('jobs'),
           typeof MTK.Store.tail === 'function' ? (await MTK.Store.tail('events', 50)).reverse() : (await MTK.Store.getAll('events')).slice(-50),
-          chromeApi.storage.local.get(['challengeLog']).then((local) => local.challengeLog || [])
+          chromeApi.storage.local.get(['challengeLog']).then((local) => local.challengeLog || []),
+          typeof MTK.Store.countOutbox === 'function' ? MTK.Store.countOutbox() : { pending: 0, sent: 0, failed: 0, auth_error: 0 }
         ]);
-        return sendResponse({ ok: true, ...stored, counts: { leads: leadCount, jobs: jobs.length, queued: jobs.filter((job) => job.status === 'queued').length, phones: phoneCount, websites: websiteCount, emails: emailCount }, jobs: jobs.slice(0, 100).map(({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error }) => ({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error })), challenge: stored.guard?.challenge || null, challengeLog: challengeLog.slice(-30), events });
+        return sendResponse({ ok: true, ...stored, counts: { leads: leadCount, jobs: jobs.length, queued: jobs.filter((job) => job.status === 'queued').length, phones: phoneCount, websites: websiteCount, emails: emailCount }, outbox, jobs: jobs.slice(0, 100).map(({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error }) => ({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error })), challenge: stored.guard?.challenge || null, challengeLog: challengeLog.slice(-30), events });
       }
       if (message.type === 'CANCEL_JOB') {
         if (!message.jobKey) return sendResponse({ ok: false, error: 'missing_job_key' });
@@ -649,10 +721,38 @@ if (typeof importScripts === 'function') importScripts(
         const result = await downloadFile(filename, 'application/json', JSON.stringify(backup));
         return sendResponse({ ok: Boolean(result?.ok), filename, leads: backup.leads.length, error: result?.error || '' });
       }
+      if (message.type === 'CRM_TEST') {
+        if (!MTK.Sync?.testConnection) return sendResponse({ ok: false, error: 'sync_unavailable' });
+        try {
+          const result = await MTK.Sync.testConnection(await crmSettings());
+          return sendResponse(result);
+        } catch (error) {
+          return sendResponse({ ok: false, error: String(error?.message || error).slice(0, 300), status: error?.status || 0 });
+        }
+      }
+      if (message.type === 'QUEUE_SYNC') {
+        const queued = await queueForSync(message.leadKeys || []);
+        const drained = await drainOutbox({ force: true });
+        return sendResponse({ ok: true, queued, ...drained });
+      }
+      if (message.type === 'SYNC_ALL') {
+        // Bulk hand-off: every lead with a usable contact channel, DNC-filtered.
+        const [leads, local] = await Promise.all([MTK.Store.getAll('leads'), chromeApi.storage.local.get(['settings'])]);
+        const dnc = local.settings?.doNotContact || [];
+        const keys = leads.filter((lead) => (lead.phone_e164 || lead.email) && !(typeof MTK.dncMatch === 'function' && MTK.dncMatch(lead, dnc))).map((lead) => String(lead.lead_key || ''));
+        const queued = await queueForSync(keys);
+        const drained = await drainOutbox({ force: true });
+        return sendResponse({ ok: true, queued, ...drained });
+      }
       if (message.type === 'LIST_LEADS') {
         // Dashboard bulk load: one-shot snapshot the page filters/renders locally.
-        const [leads, local] = await Promise.all([MTK.Store.getAll('leads'), chromeApi.storage.local.get(['settings'])]);
-        return sendResponse({ ok: true, leads, doNotContact: local.settings?.doNotContact || [] });
+        const [leads, outbox, local] = await Promise.all([MTK.Store.getAll('leads'), MTK.Store.getAll('outbox'), chromeApi.storage.local.get(['settings'])]);
+        return sendResponse({
+          ok: true, leads,
+          // Per-lead sync badges; payload is dropped — the dashboard only needs status.
+          outbox: outbox.map(({ lead_key, status, attempts, last_error, sent_at, next_attempt_at }) => ({ lead_key, status, attempts, last_error, sent_at, next_attempt_at })),
+          doNotContact: local.settings?.doNotContact || []
+        });
       }
       if (message.type === 'DELETE_LEAD') {
         if (!message.leadKey) return sendResponse({ ok: false, error: 'missing_lead_key' });
@@ -706,7 +806,7 @@ if (typeof importScripts === 'function') importScripts(
     });
   });
   chromeApi.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === ALARM_NAME) void drive();
+    if (alarm.name === ALARM_NAME) { void drive(); void drainOutbox({}); }
     if (alarm.name === 'mtk-collector-daily-backup') void dailyBackup();
   });
   chromeApi.tabs.onReplaced.addListener((addedTabId, removedTabId) => {

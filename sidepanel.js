@@ -21,6 +21,26 @@ function updateCities() {
     return option;
   }));
 }
+// Preset buttons: one per industry, weight-ordered; a campaign lane can narrow the set.
+function renderPresets(industries) {
+  const presetsRow = document.getElementById('presets');
+  presetsRow.replaceChildren(...industries
+    .filter((industry) => industry.search)
+    .sort((a, b) => Number(b.weight || 0) - Number(a.weight || 0))
+    .map((industry) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'preset';
+      button.textContent = industry.label;
+      button.title = `${industry.label} → "${industry.search}" (${industry.product})`;
+      button.addEventListener('click', () => {
+        document.getElementById('keyword').value = industry.search;
+        document.getElementById('queue-status').textContent = `Preset filled: ${industry.label} — choose a city, then Add to queue.`;
+        citySelect.focus();
+      });
+      return button;
+    }));
+}
 async function refresh() {
   const state = await request('GET_STATE');
   if (!state?.ok) return;
@@ -34,6 +54,9 @@ async function refresh() {
   lastGuard = guard;
   document.getElementById('guard').textContent = guardText(guard);
   renderJobs(state.jobs || []);
+  const outbox = state.outbox || {};
+  const crmBits = [outbox.sent && `${outbox.sent} sent`, (outbox.pending || 0) && `${outbox.pending} queued`, (outbox.failed || 0) && `${outbox.failed} failed`, outbox.auth_error && 'token rejected'].filter(Boolean);
+  if (crmBits.length) document.getElementById('crm-status').textContent = `CRM outbox: ${crmBits.join(' · ')}.`;
   const banner = document.getElementById('challenge-banner');
   const goButton = document.getElementById('go-to-block');
   const challenge = state.challenge;
@@ -108,26 +131,26 @@ setInterval(() => {
 
 (async () => {
   locations = await (await fetch(chrome.runtime.getURL('config/locations.json'))).json();
-  // Campaign presets: one button per industry, ordered by scoring weight. Clicking one
-  // prefills the keyword form (industries.json now carries an explicit search keyword).
   const industries = await (await fetch(chrome.runtime.getURL('config/industries.json'))).json();
-  const presetsRow = document.getElementById('presets');
-  presetsRow.replaceChildren(...industries
-    .filter((industry) => industry.search)
-    .sort((a, b) => Number(b.weight || 0) - Number(a.weight || 0))
-    .map((industry) => {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'preset';
-      button.textContent = industry.label;
-      button.title = `${industry.label} → "${industry.search}" (${industry.product})`;
-      button.addEventListener('click', () => {
-        document.getElementById('keyword').value = industry.search;
-        document.getElementById('queue-status').textContent = `Preset filled: ${industry.label} — choose a city, then Add to queue.`;
-        citySelect.focus();
-      });
-      return button;
-    }));
+  const campaigns = await (await fetch(chrome.runtime.getURL('config/campaigns.json'))).json();
+  const industriesById = new Map(industries.map((industry) => [industry.id, industry]));
+  const campaignSelect = document.getElementById('campaign');
+  const campaignNote = document.getElementById('campaign-note');
+  campaignSelect.replaceChildren(new Option('All industries (no lane)', 'all'), ...campaigns.map((campaign) => new Option(campaign.label, campaign.id)));
+  // A campaign lane narrows the preset row to its industries, pins the country, and can
+  // carry a hand-off note (the founders lane explains why Maps cannot collect it).
+  campaignSelect.addEventListener('change', () => {
+    const campaign = campaigns.find((entry) => entry.id === campaignSelect.value);
+    renderPresets(campaign?.industries?.length ? campaign.industries.map((id) => industriesById.get(id)).filter(Boolean) : industries);
+    if (campaign?.country && [...countrySelect.options].some((option) => option.value === campaign.country)) {
+      countrySelect.value = campaign.country;
+      updateCities();
+      if (campaign.cities?.length === 1) citySelect.value = [...citySelect.options].find((option) => option.dataset.cityName === campaign.cities[0])?.value || citySelect.value;
+    }
+    campaignNote.textContent = campaign?.note || '';
+    campaignNote.hidden = !campaign?.note;
+  });
+  renderPresets(industries);
   const fromCountry = document.getElementById('from-country');
   for (const [code, country] of Object.entries(locations.countries)) {
     const option = document.createElement('option');
@@ -141,6 +164,40 @@ setInterval(() => {
   fromCountry.addEventListener('change', async () => {
     const current = await chrome.storage.local.get(['settings']);
     await chrome.storage.local.set({ settings: { ...(current.settings || {}), collectedFromCountry: fromCountry.value } });
+  });
+  const crmUrl = document.getElementById('crm-url');
+  const crmToken = document.getElementById('crm-token');
+  const crmStatus = document.getElementById('crm-status');
+  if (stored.settings?.crm?.baseUrl) crmUrl.value = stored.settings.crm.baseUrl;
+  if (stored.settings?.crm?.token) crmToken.value = stored.settings.crm.token;
+  crmStatus.textContent = stored.settings?.crm?.baseUrl && stored.settings?.crm?.token ? 'Saved. Test the connection to confirm.' : 'Not connected.';
+  document.getElementById('crm-save').addEventListener('click', async () => {
+    const baseUrl = String(crmUrl.value || '').trim().replace(/\/+$/, '');
+    const token = String(crmToken.value || '').trim();
+    if (!baseUrl || !token) { crmStatus.textContent = 'Enter the CRM address and your capture token.'; return; }
+    // The CRM origin is optional-host: granted per connection, per user gesture.
+    let origin = '';
+    try { origin = new URL(/^https?:\/\//.test(baseUrl) ? baseUrl : `https://${baseUrl}`).origin; } catch (_) { crmStatus.textContent = 'That address does not look like a URL.'; return; }
+    try {
+      if (!(await chrome.permissions.contains({ origins: [`${origin}/*`] }))) await chrome.permissions.request({ origins: [`${origin}/*`] });
+    } catch (_) { /* the request may be unavailable in some embeds; fetch then relies on the CRM's CORS */ }
+    const current = await chrome.storage.local.get(['settings']);
+    await chrome.storage.local.set({ settings: { ...(current.settings || {}), crm: { baseUrl, token } } });
+    crmStatus.textContent = 'Saved. Test the connection to confirm.';
+  });
+  document.getElementById('crm-test').addEventListener('click', async () => {
+    crmStatus.textContent = 'Testing…';
+    const result = await request('CRM_TEST');
+    crmStatus.textContent = result?.ok
+      ? `Connected as ${result.email} (${result.role}). Extension on the CRM: ${result.latestVersion || 'unknown'}.`
+      : `Connection failed: ${result?.error || 'unknown error'}`;
+  });
+  document.getElementById('crm-sync').addEventListener('click', async () => {
+    crmStatus.textContent = 'Syncing…';
+    const result = await request('SYNC_ALL');
+    crmStatus.textContent = result?.ok
+      ? `Queued ${result.queued} leads · sent ${result.sent}${result.failed ? ` · ${result.failed} failed (will retry with backoff)` : ''}.`
+      : `Sync failed: ${result?.error || 'unknown error'}`;
   });
   countrySelect.addEventListener('change', updateCities);
   updateCities();

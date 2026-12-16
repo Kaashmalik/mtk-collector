@@ -26,6 +26,11 @@ test('MV3 manifest has local-only required permissions and shell entrypoints', (
   for (const script of dashboardScripts) assert.ok(fs.existsSync(path.join(root, script)), `dashboard script ${script} must exist`);
   assert.ok(!/https?:\/\//.test(dashboardHtml), 'no remote resources in the dashboard shell');
   assert.ok(!/https?:\/\/(?!www\.w3\.org)/.test(fs.readFileSync(path.join(root, 'dashboard.js'), 'utf8').replace(/http:\/\/www\.w3\.org\/2000\/svg/g, '')), 'no remote calls from dashboard.js');
+  // Sync + compliance are wired into every context that needs them.
+  const backgroundHead = fs.readFileSync(path.join(root, 'background.js'), 'utf8');
+  assert.ok(backgroundHead.includes("'lib/compliance.js'") && backgroundHead.includes("'lib/sync.js'"), 'the service worker imports compliance and sync');
+  const offscreenHtml = fs.readFileSync(path.join(root, 'offscreen.html'), 'utf8');
+  assert.ok(offscreenHtml.indexOf('lib/compliance.js') < offscreenHtml.indexOf('lib/parse-website.js'), 'offscreen loads the compliance guard before the parser');
 });
 
 test('fake Chrome supports durable storage, alarm, and tab operations', async () => {

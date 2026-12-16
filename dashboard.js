@@ -2,7 +2,7 @@
 
 const $id = (id) => document.getElementById(id);
 const state = {
-  leads: [], dnc: [], filtered: [], page: 1, pageSize: 100,
+  leads: [], dnc: [], filtered: [], outbox: new Map(), page: 1, pageSize: 100,
   selected: new Set(), sort: { key: 'lead_score', dir: -1 },
   events: [], challengeLog: [], guard: {}, counts: {}, running: false, quiet: false,
   drawerLead: null, options: { countries: new Set(), cities: new Set(), categories: new Set() }
@@ -25,6 +25,9 @@ async function loadState() {
   state.guard = snapshot.guard || {};
   state.events = snapshot.events || [];
   state.challengeLog = snapshot.challengeLog || [];
+  state.outboxSent = snapshot.outbox?.sent ?? 0;
+  state.outboxPending = (snapshot.outbox?.pending ?? 0) + (snapshot.outbox?.auth_error ?? 0);
+  state.outboxFailed = snapshot.outbox?.failed ?? 0;
   const status = $id('status');
   status.textContent = state.running ? (state.quiet ? 'Paused — outside collection hours' : 'Running') : 'Ready';
   status.className = `status ${state.running ? (state.quiet ? 'paused' : 'running') : 'idle'}`;
@@ -38,6 +41,7 @@ async function loadLeads() {
   if (!response?.ok) return;
   state.leads = response.leads || [];
   state.dnc = response.doNotContact || [];
+  state.outbox = new Map((response.outbox || []).map((entry) => [entry.lead_key, entry]));
   rebuildOptions();
   applyFilters();
   renderTiles(); // tiles mix GET_STATE counts with lead-derived values (panels, enrichment)
@@ -125,6 +129,7 @@ function renderTiles() {
     { label: 'Leads last hour', value: leadsHour, cls: leadsHour > 0 ? 'good' : '' },
     { label: 'Panels opened', value: panels, cls: '' },
     { label: 'Sites enriched', html: `${enriched} <span class="muted">/ ${withSite} sites</span>`, cls: '' },
+    { label: 'CRM synced', value: state.outboxSent ?? 0, cls: (state.outboxPending || state.outboxFailed) ? 'warn' : 'good' },
     { label: 'Blocks today', value: blocks, cls: blocks > 0 ? 'bad' : 'good' },
     { label: 'Cooldown', value: cooldownLeft ? `${cooldownLeft}m` : '—', cls: cooldownLeft ? 'warn' : '' },
     { label: 'Selector fallbacks', value: fallbacks, cls: fallbacks > 0 ? 'warn' : 'good' }
@@ -161,7 +166,7 @@ function renderTable() {
     });
     const cells = [
       `<td class="check"></td>`,
-      `<td><strong>${esc(lead.name || '—')}</strong>${lead.freshness === 'unverified' ? ' <span class="chip warn">unverified</span>' : ''}</td>`,
+      `<td><strong>${esc(lead.name || '—')}</strong>${lead.freshness === 'unverified' ? ' <span class="chip warn">unverified</span>' : ''}${syncChip(lead)}</td>`,
       `<td>${esc(lead.city || '—')}</td>`,
       `<td>${esc(lead.category || '—')}</td>`,
       `<td>${lead.lead_score ?? '—'}</td>`,
@@ -196,7 +201,19 @@ function updateSelectionUi() {
   const button = $id('export-selected');
   button.disabled = state.selected.size === 0;
   button.textContent = `Export selected (${state.selected.size})`;
+  const crm = $id('send-crm');
+  crm.disabled = state.selected.size === 0;
+  crm.textContent = `Send to CRM (${state.selected.size})`;
   $id('check-all').checked = state.filtered.length > 0 && state.filtered.every((lead) => state.selected.has(lead.lead_key));
+}
+// CRM sync badge from the outbox entry (payload-free) — one chip state per status.
+function syncChip(lead) {
+  const entry = state.outbox.get(lead.lead_key);
+  if (!entry) return '';
+  if (entry.status === 'sent') return ' <span class="chip">synced</span>';
+  if (entry.status === 'auth_error') return ' <span class="chip warn" title="The CRM rejected the capture token">token</span>';
+  if (entry.status === 'failed') return ` <span class="chip warn" title="${esc(entry.last_error || 'sync failed, retrying with backoff')}">sync retry</span>`;
+  return ' <span class="chip warn">CRM queued</span>';
 }
 
 // --- charts ------------------------------------------------------------------------
@@ -274,6 +291,8 @@ function renderDrawer(lead) {
     parts.push(`<dt>${label}</dt><dd>${esc(lead[key])}</dd>`);
   }
   parts.push(`<dt>Stages</dt><dd>${Object.entries(lead.stages || {}).map(([key, value]) => `<span class="chip ${value === 'done' ? '' : 'warn'}">${esc(key)}: ${esc(value)}</span>`).join(' ') || '—'}</dd>`);
+  const outbox = state.outbox.get(lead.lead_key);
+  if (outbox) parts.push(`<dt>CRM sync</dt><dd>${outbox.status === 'sent' ? 'sent' : outbox.status === 'auth_error' ? 'token rejected' : outbox.status === 'failed' ? `retrying (${outbox.attempts}×: ${esc(outbox.last_error || 'failed')})` : 'queued'}${outbox.sent_at ? ` · ${esc(dateText(outbox.sent_at))}` : ''}</dd>`);
   if (Array.isArray(lead.fit_reasons) && lead.fit_reasons.length) parts.push(`<dt>Fit reasons</dt><dd><ul>${lead.fit_reasons.map((reason) => `<li>${esc(reason)}</li>`).join('')}</ul></dd>`);
   parts.push('</dl>');
   const sources = Object.entries(lead.field_sources || {});
@@ -332,6 +351,15 @@ async function exportAll() {
   const result = await request('EXPORT_CSV');
   window.alert(result?.ok ? `CSV download started (${result.rows} eligible rows).` : `Export failed: ${result?.error || 'unknown error'}`);
 }
+async function sendSelectedToCrm() {
+  const keys = [...state.selected];
+  if (!keys.length) return;
+  const result = await request('QUEUE_SYNC', { leadKeys: keys });
+  window.alert(result?.ok
+    ? `Queued ${result.queued} leads · sent ${result.sent}${result.failed ? ` · ${result.failed} failed (will retry with backoff)` : ''}. They appear in Admin → Raw leads.`
+    : `Send failed: ${result?.error || 'configure the CRM connection in the sidepanel first'}`);
+  if (result?.ok) { await loadState(); await loadLeads(); }
+}
 function copyTable() {
   const headers = ['name', 'city', 'category', 'phone_e164', 'website', 'lead_tier', 'lead_score', 'review_count', 'last_seen'];
   const lines = [headers.join('\t')];
@@ -355,6 +383,7 @@ async function copyDiagnostics() {
     `Counts: ${JSON.stringify(state.counts)}`,
     `Guard: ${JSON.stringify(state.guard)}`,
     `Tiers: ${JSON.stringify(tiers)} · Freshness: ${JSON.stringify(freshness)}`,
+    `CRM outbox: ${JSON.stringify({ sent: state.outboxSent, pending: state.outboxPending, failed: state.outboxFailed })}`,
     `Challenges (last 30): ${JSON.stringify(state.challengeLog.slice(-10))}`,
     `Events by type (recent): ${JSON.stringify(eventCounts)}`,
     `Selector fallbacks in recent window: ${state.events.filter((event) => event.type === 'selector_fallback').length}`
@@ -382,6 +411,7 @@ $id('check-all').addEventListener('change', (event) => {
 $id('page-prev').addEventListener('click', () => { state.page = Math.max(1, state.page - 1); renderTable(); });
 $id('page-next').addEventListener('click', () => { state.page += 1; applyFilters(); });
 $id('export-selected').addEventListener('click', () => void exportSelected());
+$id('send-crm').addEventListener('click', () => void sendSelectedToCrm());
 $id('export-all').addEventListener('click', () => void exportAll());
 $id('copy-table').addEventListener('click', copyTable);
 $id('copy-diagnostics').addEventListener('click', () => void copyDiagnostics());
