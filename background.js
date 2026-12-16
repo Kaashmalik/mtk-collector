@@ -265,7 +265,7 @@ if (typeof importScripts === 'function') importScripts(
         const local = await chromeApi.storage.local.get(['guard']);
         if (buttonIndex === 0) {
           const tabId = local.guard?.challenge?.tabId;
-          if (tabId) await chromeApi.tabs.update(tabId, { active: true }).catch(() => {});
+          if (tabId) await showTab(tabId);
         } else {
           await stop('notification');
         }
@@ -275,7 +275,7 @@ if (typeof importScripts === 'function') importScripts(
       void (async () => {
         if (notificationId !== CHALLENGE_NOTIFICATION_ID) return;
         const tabId = (await chromeApi.storage.local.get(['guard'])).guard?.challenge?.tabId;
-        if (tabId) await chromeApi.tabs.update(tabId, { active: true }).catch(() => {});
+        if (tabId) await showTab(tabId);
       })();
     });
   } catch (_) { /* notification listeners are optional */ }
@@ -843,6 +843,48 @@ if (typeof importScripts === 'function') importScripts(
   async function cacheWebsiteResult(site, result) {
     await MTK.Store.putSiteCache({ site, rules_version: WEBSITE_RULES_VERSION, fetched_at: Date.now(), result });
   }
+  // --- Worker tabs -----------------------------------------------------------------
+  // Maps only loads more results while its page is on screen: Chrome pauses rendering
+  // in background tabs, so a list in a hidden tab never grows. Each worker therefore
+  // gets its own unfocused window where its tab is the active one, which keeps it
+  // rendering without taking over the tab the person is using. Without the windows API
+  // (tests, restricted builds) it falls back to a background tab and the stall checks
+  // in the feed loop report a hidden tab instead of finishing early.
+  async function openWorkerTab(url) {
+    if (typeof chromeApi.windows?.create === 'function') {
+      try {
+        const created = await chromeApi.windows.create({ url, focused: false, state: 'normal', width: 1200, height: 900 });
+        const tab = created?.tabs?.[0];
+        if (tab?.id != null) return tab;
+        if (created?.id != null) await chromeApi.windows.remove?.(created.id).catch?.(() => {});
+      } catch (error) {
+        await event('worker_window_failed', { reason: error?.message || 'windows_create_failed' });
+      }
+    }
+    return chromeApi.tabs.create({ url, active: false });
+  }
+  // Puts a worker tab back on screen without stealing focus: makes it the active tab
+  // and un-minimizes its window.
+  async function revealWorkerTab(tabId) {
+    try {
+      await chromeApi.tabs.update(tabId, { active: true });
+      const tab = await chromeApi.tabs.get(tabId);
+      if (tab?.windowId != null && typeof chromeApi.windows?.update === 'function') {
+        const win = await chromeApi.windows.get?.(tab.windowId).catch?.(() => null);
+        if (!win || win.state === 'minimized') await chromeApi.windows.update(tab.windowId, { state: 'normal' });
+      }
+    } catch (_) { /* the stall check reports it if the tab stays hidden */ }
+  }
+  // For a person's request ("show me the blocked tab"): the tab and its window come to
+  // the front, since activating a tab inside a background window shows nothing.
+  async function showTab(tabId) {
+    if (!tabId) return;
+    try {
+      const tab = await chromeApi.tabs.update(tabId, { active: true });
+      const windowId = tab?.windowId ?? (await chromeApi.tabs.get(tabId))?.windowId;
+      if (windowId != null && typeof chromeApi.windows?.update === 'function') await chromeApi.windows.update(windowId, { focused: true, state: 'normal' });
+    } catch (_) { /* tab already closed */ }
+  }
   // --- Feed collection: Eclair's service-worker-driven loop ---------------------
   // All timing lives in the worker because Chrome throttles in-page timers in
   // background tabs: the tab only acts when told (extract a step, open a panel,
@@ -851,6 +893,7 @@ if (typeof importScripts === 'function') importScripts(
   const FEED_READY_TRIES = 8; // ~20s for the feed to appear before pausing the job
   const PANELS_PER_STEP = 8;  // panel reads between extraction and the next scroll
   const FEED_LOADING_LIMIT = 6; // steps of spinner without progress before a diagnostic pause
+  const FEED_STALL_LIMIT = 3;   // steps where the list could not move (hidden tab or stuck box) before a pause
 
   // Shapes and saves the records from one feed step exactly like the old per-page
   // path: country context, confidence, phone parsing, dedupe, provenance.
@@ -1170,6 +1213,7 @@ if (typeof importScripts === 'function') importScripts(
     let lastHeight = 0;
     let lastSignature = '';
     let loadingStreak = 0;
+    let stalls = 0;
     let finalPass = false;
     let notReadyTries = 0;
     let everCards = false;
@@ -1280,7 +1324,24 @@ if (typeof importScripts === 'function') importScripts(
         await event('parser_drift', { job_key: job.job_key, card_count: response.cardCount || 0, reason: 'feed_stuck_loading' });
         return;
       }
-      const settled = !finalPass && !loading && saved.added === 0 && height > 0 && height === lastHeight && signature === lastSignature;
+      // A list only "settles" when it really sits at the bottom of a visible page. Maps
+      // stops loading in a hidden tab and a box that cannot move looks identical to the
+      // end of the list, so both are stalls to fix or report, never a completion.
+      const noProgress = !finalPass && !loading && saved.added === 0 && height > 0 && height === lastHeight && signature === lastSignature;
+      const hidden = scroll.visible === false;
+      const boxStuck = scroll.moved === false && scroll.atBottom === false;
+      if (noProgress && (hidden || boxStuck)) {
+        stalls += 1;
+        if (hidden && stalls === 1) await revealWorkerTab(tabId);
+        if (stalls >= FEED_STALL_LIMIT) {
+          const reason = hidden ? 'feed_tab_hidden' : 'feed_scroll_stuck';
+          if (!(await updateOwned(fence, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, page: steps, feed_steps: steps, last_error: reason }))) return;
+          await releaseWorker(tabId, fence);
+          await event(reason, { job_key: job.job_key, card_count: response.cardCount || 0, scroll_top: Number(scroll.scrollTop || 0), scrollable: scroll.scrollable !== false });
+          return;
+        }
+      } else if (!noProgress) stalls = 0;
+      const settled = noProgress && !hidden && !boxStuck;
       if (height > 0 && !settled) lastHeight = height;
       lastSignature = signature;
       stable = settled ? stable + 1 : 0;
@@ -1453,7 +1514,7 @@ if (typeof importScripts === 'function') importScripts(
       if (!job) break;
       let tab;
       try {
-        tab = await chromeApi.tabs.create({ url: searchUrl(job), active: false });
+        tab = await openWorkerTab(searchUrl(job));
         const attached = await MTK.Store.updateJobIfOwner(job.job_key, owner, { active_tab_id: tab.id }, runId);
         if (!attached) { await chromeApi.tabs.remove(tab.id).catch(() => {}); break; }
         const registered = await stateWrite(async () => {
@@ -1699,10 +1760,20 @@ if (typeof importScripts === 'function') importScripts(
       }
       if (message.type === 'RESTORE_BACKUP') return sendResponse(await restoreBackup(message.backup));
       if (message.type === 'RESUME_AFTER_HUMAN') return sendResponse(await resumeAfterHuman());
+      if (message.type === 'SHOW_JOB_TAB') {
+        await bootReady;
+        const job = message.jobKey ? await getJob(String(message.jobKey)) : null;
+        const tabId = Number(job?.active_tab_id || 0);
+        if (!tabId) return sendResponse({ ok: false, error: 'no_tab' });
+        const exists = await chromeApi.tabs.get(tabId).then(() => true, () => false);
+        if (!exists) return sendResponse({ ok: false, error: 'tab_closed' });
+        await showTab(tabId);
+        return sendResponse({ ok: true });
+      }
       if (message.type === 'GO_TO_BLOCKED_TAB') {
         const local = await chromeApi.storage.local.get(['guard']);
         const tabId = Number(local.guard?.challenge?.tabId || 0);
-        if (tabId) await chromeApi.tabs.update(tabId, { active: true }).catch(() => {});
+        if (tabId) await showTab(tabId);
         return sendResponse({ ok: Boolean(tabId) });
       }
       if (message.type === 'PAGE_READY') {

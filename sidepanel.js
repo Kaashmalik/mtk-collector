@@ -96,6 +96,9 @@ function guardText(guard) {
   return blocks.trim();
 }
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+function problemText(code) {
+  return typeof globalThis.MTK?.jobProblemText === 'function' ? globalThis.MTK.jobProblemText(code) : String(code || '');
+}
 function renderJobs(jobs) {
   const container = document.getElementById('jobs');
   if (!jobs.length) { container.innerHTML = '<p class="muted">No jobs yet. Add one below.</p>'; return; }
@@ -107,7 +110,7 @@ function renderJobs(jobs) {
     card.innerHTML = `<div class="job-row"><strong>${escapeHtml(job.keyword)} × ${escapeHtml(job.city)}</strong><span class="chip">${escapeHtml(job.status)}</span></div>` +
       `<div class="bar"><span style="width:${pct}%"></span></div>` +
       `<p class="meta">${job.collected}/${target} leads · page ${job.page}${job.attempts ? ` · attempt ${job.attempts}` : ''}</p>` +
-      (job.last_error ? `<p class="error">${escapeHtml(job.last_error)}</p>` : '');
+      (job.last_error ? `<p class="error" title="${escapeHtml(job.last_error)}">${escapeHtml(problemText(job.last_error))}</p>` : '');
     const actions = document.createElement('div');
     actions.className = 'actions';
     if (['queued', 'running', 'paused'].includes(job.status)) {
@@ -117,10 +120,18 @@ function renderJobs(jobs) {
       cancel.addEventListener('click', async () => { await request('CANCEL_JOB', { jobKey: job.job_key }); await refresh(); });
       actions.append(cancel);
     }
-    if (['failed', 'cancelled'].includes(job.status)) {
+    if (job.status === 'paused' && job.active_tab_id) {
+      const show = document.createElement('button');
+      show.type = 'button';
+      show.className = 'ghost';
+      show.textContent = 'Show Maps window';
+      show.addEventListener('click', async () => { await request('SHOW_JOB_TAB', { jobKey: job.job_key }); });
+      actions.append(show);
+    }
+    if (['failed', 'cancelled', 'paused', 'partial'].includes(job.status)) {
       const retry = document.createElement('button');
       retry.type = 'button';
-      retry.textContent = 'Requeue';
+      retry.textContent = job.status === 'partial' ? 'Continue' : 'Retry';
       retry.addEventListener('click', async () => { await request('RETRY_JOB', { jobKey: job.job_key }); await refresh(); });
       actions.append(retry);
     }
@@ -242,7 +253,7 @@ setInterval(() => {
       checkbox.checked = true;
       checkbox.dataset.index = String(index);
       const text = document.createElement('span');
-      text.textContent = query.keyword;
+      text.textContent = query.source === 'google_search' ? `${query.keyword} · Search` : query.keyword;
       label.title = query.reason || '';
       label.append(checkbox, text);
       return label;
@@ -259,10 +270,17 @@ setInterval(() => {
     const city = locations.cities.find((entry) => entry.id === citySelect.value);
     const chosen = [...suggestChips.querySelectorAll('input:checked')].map((input) => suggestedQueries[Number(input.dataset.index)]).filter(Boolean);
     if (!chosen.length || !city) { suggestNotes.textContent = 'Tick at least one keyword.'; return; }
-    const jobs = chosen.map((query) => ({ keyword: query.keyword, city: city.name, region: city.region, cc: city.country,
-      target: Number(document.getElementById('target').value) || 60 }));
+    const jobs = chosen.map((query) => MTK.jobFromSuggestion(query, city, document.getElementById('target').value));
     const queued = await request('ADD_JOBS', { jobs });
-    suggestNotes.textContent = queued?.ok ? `Queued ${jobs.length} job${jobs.length === 1 ? '' : 's'}.` : 'Queueing failed — try again.';
+    if (!queued?.ok) suggestNotes.textContent = `Queueing failed: ${queued?.error || 'try again'}.`;
+    else {
+      const parts = [`Queued ${queued.added} new job${queued.added === 1 ? '' : 's'}`];
+      const already = jobs.length - queued.added - (queued.skipped || 0);
+      if (already > 0) parts.push(`${already} already in the queue`);
+      if (queued.skipped) parts.push(`${queued.skipped} skipped because Organic Search is off`);
+      suggestNotes.textContent = `${parts.join(', ')}.`;
+      startButton.disabled = false;
+    }
     confirmButton.hidden = true;
     await refresh();
   });

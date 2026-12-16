@@ -65,18 +65,52 @@
     if (!panel.name || (!/\/maps\/place\//.test(url) && !panel.address && !panel.phone)) return null;
     return { single: true, records: [{ ...panel, card_index: -1, stages: { panel: 'done' } }] };
   }
-  function scrollFeedStep(feed) {
-    if (!feed) return;
+  // Maps has moved the scrollbar between the feed and its wrappers over time, so scroll
+  // whichever element actually overflows: the feed itself when it scrolls, otherwise the
+  // nearest scrollable ancestor. Setting scrollTop on a box that does not overflow is a
+  // silent no-op, which is how a collector "stops scrolling" with no error.
+  function canScroll(node, doc = document) {
+    if (!node || Number(node.scrollHeight || 0) - Number(node.clientHeight || 0) <= 4) return false;
+    const style = doc.defaultView?.getComputedStyle ? doc.defaultView.getComputedStyle(node) : null;
+    const overflow = String(style?.overflowY || style?.overflow || '');
+    return !overflow || /auto|scroll|overlay/.test(overflow);
+  }
+  function scrollContainer(feed, doc = document) {
+    for (let node = feed, depth = 0; node && node !== doc.documentElement && depth < 8; node = node.parentElement, depth += 1) {
+      if (canScroll(node, doc)) return node;
+    }
+    return feed;
+  }
+  function pageVisible(doc = document) {
+    return String(doc.visibilityState || 'visible') !== 'hidden';
+  }
+  // Pushes the list to its bottom edge (the verified Eclair behaviour that makes Maps
+  // load the next group) and reports what really happened, so the worker can tell
+  // "Maps loaded more" from "the box never moved".
+  function scrollFeedStep(feed, doc = document) {
+    if (!feed) return { moved: false, atBottom: false, scrollable: false };
+    const box = scrollContainer(feed, doc);
+    const before = Number(box.scrollTop || 0);
+    const view = Math.max(200, Number(box.clientHeight || 0));
     const cards = feed.querySelectorAll?.('div[role="article"]') || [];
     const lastCard = cards[cards.length - 1];
     if (lastCard && typeof lastCard.scrollIntoView === 'function') {
       try { lastCard.scrollIntoView({ block: 'end', inline: 'nearest' }); } catch (_) { /* not fatal */ }
     }
-    try { feed.scrollTop = feed.scrollHeight; } catch (_) { /* read-only in tests */ }
-    if (typeof feed.scrollTo === 'function') {
-      try { feed.scrollTo(0, feed.scrollHeight); } catch (_) { /* not fatal */ }
+    const goal = Number(box.scrollHeight || 0);
+    if (typeof box.scrollTo === 'function') {
+      try { box.scrollTo(0, goal); } catch (_) { /* not fatal */ }
     }
-    try { if (typeof Event === 'function' && feed.dispatchEvent) feed.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (_) { /* not fatal */ }
+    try { if (Number(box.scrollTop || 0) < goal) box.scrollTop = goal; } catch (_) { /* read-only in tests */ }
+    // Maps listens for wheel and scroll input on the list; a real wheel event is what a
+    // person produces, and a scroll event covers pages that skip a frame while busy.
+    try {
+      if (typeof WheelEvent === 'function' && box.dispatchEvent) box.dispatchEvent(new WheelEvent('wheel', { deltaY: view, bubbles: true, cancelable: true }));
+    } catch (_) { /* not fatal */ }
+    try { if (typeof Event === 'function' && box.dispatchEvent) box.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (_) { /* not fatal */ }
+    const after = Number(box.scrollTop || 0);
+    const maxTop = Math.max(0, Number(box.scrollHeight || 0) - Number(box.clientHeight || 0));
+    return { moved: after > before, atBottom: after >= maxTop - 4, scrollable: canScroll(box, doc), scrollTop: after };
   }
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === 'PING_CONTENT') { sendResponse({ ok: true }); return false; }
@@ -102,8 +136,9 @@
         ...MTK.parseCardPage(document, message.query || {}),
         blocked: false,
         feedReady: true,
-        feedHeight: Number(feed.scrollHeight) || 0,
+        feedHeight: Number(scrollContainer(feed).scrollHeight || feed.scrollHeight) || 0,
         reachedEnd: feedReachedEnd(feed),
+        visible: pageVisible(),
         loading: feedLoading(feed)
       });
       return false;
@@ -129,8 +164,9 @@
       if (detectBlock()) { sendResponse({ blocked: true }); return false; }
       const feed = feedNode();
       if (!feed) { sendResponse({ blocked: false, ok: false, feedReady: false, feedHeight: 0, reachedEnd: false, loading: false }); return false; }
-      scrollFeedStep(feed);
-      sendResponse({ blocked: false, ok: true, feedReady: true, feedHeight: Number(feed.scrollHeight) || 0, reachedEnd: feedReachedEnd(feed), loading: feedLoading(feed) });
+      const moved = scrollFeedStep(feed);
+      sendResponse({ blocked: false, ok: true, feedReady: true, feedHeight: Number(scrollContainer(feed).scrollHeight || feed.scrollHeight) || 0,
+        reachedEnd: feedReachedEnd(feed), loading: feedLoading(feed), visible: pageVisible(), ...moved });
       return false;
     }
     if (message?.type === 'READ_PANEL') {
@@ -160,5 +196,5 @@
     try { chrome.runtime.sendMessage({ type: 'PING_CONTENT' }, () => void chrome.runtime.lastError); } catch (_) { /* extension context may be gone */ }
   }, Math.max(100, Number(globalThis.MTK_KEEPALIVE_MS ?? 20_000)));
   if (typeof keepAliveTimer.unref === 'function') keepAliveTimer.unref();
-  globalThis.MTKContent = Object.freeze({ detectBlock, visibleCaptcha, feedNode, feedReachedEnd, feedLoading, scrollFeedStep, noFeedOutcome });
+  globalThis.MTKContent = Object.freeze({ detectBlock, visibleCaptcha, feedNode, feedReachedEnd, feedLoading, scrollFeedStep, scrollContainer, pageVisible, noFeedOutcome });
 })();

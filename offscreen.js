@@ -18,13 +18,37 @@
     const url = MTK.normalizeUrl(value);
     if (!url) return null;
     const parsed = new URL(url);
-    if (parsed.protocol !== 'https:' || MTK.isProhibitedVisitHost(parsed.hostname)) return null;
+    if (parsed.protocol !== 'https:' || MTK.isProhibitedVisitHost(parsed.hostname) || unsafe(parsed.href)) return null;
     parsed.username = '';
     parsed.password = '';
     parsed.hash = '';
     return parsed;
   }
   function host(value) { return new URL(value).hostname.toLowerCase(); }
+  // Fail safe: without the shared check, nothing is fetched.
+  function unsafe(value) { return typeof MTK.isUnsafeFetchUrl === 'function' ? MTK.isUnsafeFetchUrl(value) : true; }
+  // Reads at most maxBytes of a body, stopping the download as soon as it is passed, so a
+  // site that streams without a length (or lies about it) cannot fill memory (audit A12).
+  async function readCapped(response, maxBytes) {
+    const reader = response.body?.getReader?.();
+    if (!reader) {
+      const bytes = await response.arrayBuffer();
+      return bytes.byteLength > maxBytes ? null : new Uint8Array(bytes);
+    }
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) { try { await reader.cancel(); } catch (_) { /* already closed */ } return null; }
+      chunks.push(value);
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+    return out;
+  }
   async function waitDomain(domain, delayMs = 1000) {
     const wait = Math.max(0, Number(DOMAIN_DELAY_MS.get(domain) || 0) - Date.now());
     if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
@@ -46,7 +70,7 @@
           const location = response.headers.get('location');
           if (!location || redirects === 3) return { ok: false, reason: 'redirect_limit' };
           const target = new URL(location, current);
-          if (target.hostname.toLowerCase() !== originalHost || MTK.isProhibitedVisitHost(target.hostname) || target.protocol !== 'https:') return { ok: false, reason: 'external_redirect' };
+          if (target.hostname.toLowerCase() !== originalHost || MTK.isProhibitedVisitHost(target.hostname) || target.protocol !== 'https:' || unsafe(target.href)) return { ok: false, reason: 'external_redirect' };
           current = target.href;
           continue;
         }
@@ -54,8 +78,8 @@
         if (!response.ok) return { ok: false, reason: `http_${response.status}` };
         const length = Number(response.headers.get('content-length') || 0);
         if (length > maxBytes) return { ok: false, reason: 'size_limit' };
-        const bytes = await response.arrayBuffer();
-        if (bytes.byteLength > maxBytes) return { ok: false, reason: 'size_limit' };
+        const bytes = await readCapped(response, maxBytes);
+        if (!bytes) return { ok: false, reason: 'size_limit' };
         return { ok: true, text: new TextDecoder('utf-8', { fatal: false }).decode(bytes), url: response.url || current, contentType: response.headers.get('content-type') || '' };
       } catch (error) {
         return { ok: false, reason: error.name === 'AbortError' ? 'timeout' : 'fetch_failed' };
@@ -68,7 +92,7 @@
   function contactUrl(base, candidate) {
     try {
       const url = new URL(candidate, base);
-      if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== host(base) || MTK.isProhibitedVisitHost(url.hostname)) return '';
+      if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== host(base) || MTK.isProhibitedVisitHost(url.hostname) || unsafe(url.href)) return '';
       return url.href;
     } catch (_) { return ''; }
   }

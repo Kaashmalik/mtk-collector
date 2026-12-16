@@ -335,11 +335,14 @@ function renderDrawer(lead) {
     body.append(link);
   }
   $id('drawer').hidden = false;
+  body.scrollTop = 0;
+  document.body.classList.add('drawer-open');
   for (const node of document.body.children) if (node !== $id('drawer')) node.inert = true;
   $id('drawer-close').focus();
 }
 function closeDrawer() {
   $id('drawer').hidden = true;
+  document.body.classList.remove('drawer-open');
   for (const node of document.body.children) node.inert = false;
   state.drawerReturn?.focus();
 }

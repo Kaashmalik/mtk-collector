@@ -116,7 +116,7 @@ No npm packages are required. Run from the repository root:
 node --test
 ```
 
-Current checked result: **168 passed, 0 failed** on Node v24.19.0. Suites cover safety, durable execution, enrichment, catalog/campaigns, CRM receipts, organic Search, approved-list imports, cursor-based dashboard paging and appearance preferences. Passing tests do not establish live Google parser accuracy or live collection results.
+Current checked result: **180 passed, 0 failed** on Node v24.19.0. Suites cover safety, durable execution, enrichment, catalog/campaigns, CRM receipts, organic Search, approved-list imports, cursor-based dashboard paging, appearance preferences and the live-use robustness fixes (hidden/stuck Maps lists, worker windows, private-address blocking, size caps, sync deadlines). Passing tests do not establish live Google parser accuracy or live collection results.
 
 ### Optional native-browser fixture smoke
 
