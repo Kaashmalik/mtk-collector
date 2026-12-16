@@ -95,7 +95,7 @@ test('the outbox store keys by lead_key, counts by status, and trims at the cap'
   await context.MTK.Store.saveOutboxEntry({ ...await context.MTK.Store.getOutboxEntry('pid:b'), status: 'sent', sent_at: 1 });
   await context.MTK.Store.saveOutboxEntry({ lead_key: 'pid:c', payload: { author: 'C' }, status: 'failed', attempts: 3, last_error: 'network_error' });
   const counts = await context.MTK.Store.countOutbox();
-  assert.deepEqual(JSON.parse(JSON.stringify(counts)), { pending: 1, sent: 1, failed: 1, auth_error: 0 });
+  assert.deepEqual(JSON.parse(JSON.stringify(counts)), { pending: 1, sent: 1, failed: 1, auth_error: 0, rejected: 0 });
   // Requeue overwrites the same lead_key (one entry per lead, never a backlog of dupes).
   await context.MTK.Store.saveOutboxEntry({ lead_key: 'pid:a', payload: { author: 'A2' } });
   assert.equal(await context.MTK.Store.count('outbox'), 3);
@@ -133,13 +133,15 @@ test('send to CRM queues, batches at 10, marks sent, and resends are no-ops by c
   assert.equal(send.ok, true);
   assert.equal(send.queued, 25);
   assert.equal(send.sent, 25);
-  const posts = fetchLog.filter((entry) => entry.options.method === 'POST').map((entry) => JSON.parse(entry.options.body));
+  // The drain also fetches the bundled catalog/packs/scoring configs for the envelope
+  // (no options object on those calls) — filter for real POSTs only.
+  const posts = fetchLog.filter((entry) => entry.options?.method === 'POST').map((entry) => JSON.parse(entry.options.body));
   assert.equal(posts.length, 3, '25 leads batch at 10 per request');
   assert.deepEqual(posts.map((post) => post.items.length), [10, 10, 5]);
   assert.equal(posts[0].mode, 'manual');
   assert.equal(posts[0].items[0].maps.client_ref, 'pid:lead-0');
   const counts = await context.MTK.Store.countOutbox();
-  assert.deepEqual(JSON.parse(JSON.stringify(counts)), { pending: 0, sent: 25, failed: 0, auth_error: 0 });
+  assert.deepEqual(JSON.parse(JSON.stringify(counts)), { pending: 0, sent: 25, failed: 0, auth_error: 0, rejected: 0 });
   // Idempotency on the wire: every item carries the lead_key as client_ref.
   const refs = new Set(posts.flatMap((post) => post.items.map((item) => item.maps.client_ref)));
   assert.equal(refs.size, 25);
@@ -209,7 +211,7 @@ test('SYNC_ALL queues only contactable, non-DNC leads and reports them through G
   assert.equal(await context.MTK.Store.getOutboxEntry('pid:no-contact'), undefined);
   assert.equal(await context.MTK.Store.getOutboxEntry('pid:dnc'), undefined);
   const state = await fake.chrome.runtime.sendMessage({ type: 'GET_STATE' });
-  assert.deepEqual(JSON.parse(JSON.stringify(state.outbox)), { pending: 0, sent: 2, failed: 0, auth_error: 0 });
+  assert.deepEqual(JSON.parse(JSON.stringify(state.outbox)), { pending: 0, sent: 2, failed: 0, auth_error: 0, rejected: 0 });
   const listed = await fake.chrome.runtime.sendMessage({ type: 'LIST_LEADS' });
   const statuses = Object.fromEntries(listed.outbox.map((entry) => [entry.lead_key, entry.status]));
   assert.equal(statuses['pid:with-phone'], 'sent');

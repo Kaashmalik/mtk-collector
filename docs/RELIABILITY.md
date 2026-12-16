@@ -167,9 +167,23 @@ The alarm tick drains due
 entries; "Sync now" forces a drain. Nothing is ever sent anywhere except the
 CRM address the human configured, and only with their personal capture token.
 
-This remains the legacy batch-success contract, not per-item server receipts:
-partial rejection, revision-aware server updates and full CRM fidelity remain
-Phase 5. Do not interpret local stale-snapshot protection as complete delivery proof.
+This was the legacy batch-success contract for a long time; the outbox now speaks the
+additive versioned envelope (lead-engine Phase 5, plan §9). New servers may answer
+with **per-item receipts**: only a receipt marks a row sent — HTTP 200 alone is not
+an acknowledgement, and an item without a receipt stays pending. `created`/`updated`/
+`already_current` mark the row sent with the CRM's row reference and revision;
+`rejected` is terminal — the reason is kept on the entry with a `needs_review` flag,
+never retried and excluded from bulk hand-offs (re-syncing one lead explicitly stays
+a human decision); `retryable_failure` rides the normal backoff ladder. Old servers
+keep the batch path with an explicit `legacy` compatibility mode recorded per entry:
+skipped rows they identify by URL keep their real CRM reason (`crm_skipped: …`)
+while the rest is acknowledged, and rows that cannot be identified fail the whole
+batch — skipped rows are never claimed as saved. A server-directed `Retry-After`
+cooldown is recorded per entry and **cannot be bypassed by forced manual drains**,
+only the routine backoff can be jumped. Every lead write stamps a new immutable
+data `revision`, which travels in each item's `maps` block. Do not interpret local
+stale-snapshot protection as complete delivery proof: CRM-side per-item receipt
+storage, promotion and board display remain pending work in mtkcodex.
 
 ### Validation status
 

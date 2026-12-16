@@ -384,6 +384,23 @@ if (typeof importScripts === 'function') importScripts(
     const local = await chromeApi.storage.local.get(['settings']);
     return { baseUrl: local.settings?.crm?.baseUrl || '', token: local.settings?.crm?.token || '', version: VERSION };
   }
+  let sourceMetaPromise;
+  // Best-effort provenance for the versioned envelope (§9.1): which catalog/pack/rules
+  // versions the collector's payloads were built from. A missing config is never a
+  // sync blocker — the CRM treats empty versions as "unreported".
+  function syncSourceMeta() {
+    sourceMetaPromise ||= Promise.all([
+      getConfig('config/catalog.json', 'catalog').catch(() => null),
+      getConfig('config/packs.json', 'packs').catch(() => null),
+      getConfig('config/scoring.json', 'scoring').catch(() => null)
+    ]).then(([catalog, packs, scoring]) => ({
+      catalog_version: catalog?.catalog_version || '',
+      packs_version: packs?.packs_version || '',
+      // scoring.json mirrors the CRM's rules and versions them with a plain `version`.
+      rules_version: scoring?.rules_version || String(scoring?.version || '')
+    }));
+    return sourceMetaPromise;
+  }
   async function queueForSync(leadKeys) {
     if (!MTK.Sync?.mapsItem) return 0;
     const keys = new Set((leadKeys || []).map(String).filter(Boolean));
@@ -402,56 +419,139 @@ if (typeof importScripts === 'function') importScripts(
     return queued;
   }
   function drainOutbox(options = {}) {
-    if (restoring) return Promise.resolve({ ok: false, error: 'restore_in_progress', sent: 0, failed: 0 });
+    if (restoring) return Promise.resolve({ ok: false, error: 'restore_in_progress', sent: 0, failed: 0, rejected: 0 });
     if (!drainInFlight) drainInFlight = drainOutboxOnce(options).finally(() => { drainInFlight = null; });
     return drainInFlight;
   }
+  // An old server identifies skipped rows only by URL: matching is safe only when every
+  // entry in the batch has a distinct non-empty URL.
+  const canMatchSkippedByURL = (batch) => {
+    const urls = batch.map((entry) => String(entry.payload?.url || ''));
+    return urls.every(Boolean) && new Set(urls).size === batch.length;
+  };
   async function drainOutboxOnce({ force = false } = {}) {
-    if (!MTK.Sync?.sendBatch) return { ok: false, error: 'sync_unavailable', sent: 0, failed: 0 };
+    if (!MTK.Sync?.sendBatch) return { ok: false, error: 'sync_unavailable', sent: 0, failed: 0, rejected: 0 };
     const crm = await crmSettings();
-    if (!crm.baseUrl || !crm.token) return { ok: false, error: 'not_configured', sent: 0, failed: 0 };
+    if (!crm.baseUrl || !crm.token) return { ok: false, error: 'not_configured', sent: 0, failed: 0, rejected: 0 };
     const batchSize = Number(MTK.Sync.SYNC_BATCH) || 10;
     const maxAttempts = Number(MTK.Sync.MAX_ATTEMPTS) || 8;
     const now = Date.now();
     const due = (await MTK.Store.getAll('outbox'))
-      .filter((entry) => entry && entry.payload && entry.status !== 'sent' && entry.status !== 'auth_error')
+      .filter((entry) => entry && entry.payload
+        && entry.status !== 'sent' && entry.status !== 'auth_error' && entry.status !== 'rejected')
+      // Manual retries may jump the routine backoff, but never a cooldown the server
+      // itself directed via Retry-After (plan §9.3).
+      .filter((entry) => Number(entry.server_cooldown_until || 0) <= now)
       .filter((entry) => force || (Number(entry.attempts || 0) < maxAttempts && Number(entry.next_attempt_at || 0) <= now))
       .sort((a, b) => Number(a.queued_at || 0) - Number(b.queued_at || 0))
       .slice(0, batchSize * 10);
     let sent = 0;
     let failed = 0;
+    let rejected = 0;
+    let receiptsMode = '';
     for (let index = 0; index < due.length; index += batchSize) {
       const batch = due.slice(index, index + batchSize);
+      const backoffFor = (attempts) => Date.now() + (MTK.Sync.backoffMs ? MTK.Sync.backoffMs(attempts) : 5 * 60_000);
       try {
-        const result = await MTK.Sync.sendBatch(crm, batch.map((entry) => entry.payload), 'maps sync');
-        // Inserted and duplicates both mean the CRM holds the row; a resend of the same
-        // lead_key is a no-op upsert either way.
-        let acknowledged = 0;
-        for (const entry of batch) {
-          if (await MTK.Store.updateOutboxIfCurrent(entry, { status: 'sent', sent_at: Date.now(), last_error: '' })) acknowledged += 1;
+        const result = await MTK.Sync.sendBatch(crm, batch.map((entry) => entry.payload), 'maps sync',
+          { sources: await syncSourceMeta() });
+        receiptsMode = result.receipts_mode;
+        if (result.receipts_mode === 'per_item') {
+          // New server: each item is acknowledged on its own. Only a receipt marks a row
+          // sent — HTTP 200 alone is not an acknowledgement (plan §9.3).
+          const byRef = new Map(result.receipts.map((receipt) => [String(receipt.client_ref), receipt]));
+          let acknowledged = 0;
+          let unacknowledged = 0;
+          for (const entry of batch) {
+            const ref = String(entry.payload?.maps?.client_ref || entry.lead_key);
+            const receipt = byRef.get(ref);
+            if (!receipt) { unacknowledged += 1; continue; }
+            const outcome = String(receipt.outcome || '');
+            const shared = {
+              crm_ref: String(receipt.crm_ref || '').slice(0, 200),
+              crm_revision: receipt.revision ?? null,
+              receipt_outcome: outcome,
+              receipts_mode: 'per_item'
+            };
+            if (outcome === 'created' || outcome === 'updated' || outcome === 'already_current') {
+              // Inserted, updated and already-current all mean the CRM holds the row; a
+              // resend of the same lead_key is a no-op upsert either way.
+              if (await MTK.Store.updateOutboxIfCurrent(entry, { status: 'sent', sent_at: Date.now(), last_error: '', ...shared })) acknowledged += 1;
+            } else if (outcome === 'rejected') {
+              // Rejections are terminal on the wire — protected fields, stale revisions,
+              // policy rules. A human must review them: retrying cannot fix the reason.
+              if (await MTK.Store.updateOutboxIfCurrent(entry, { status: 'rejected', needs_review: true,
+                last_error: String(receipt.reason || 'rejected_by_server').slice(0, 300), ...shared })) rejected += 1;
+            } else {
+              // retryable_failure (an unknown outcome is treated conservatively as
+              // retryable: resends are idempotent upserts).
+              const attempts = Number(entry.attempts || 0) + 1;
+              const serverWait = Number(receipt.retry_after_ms || 0);
+              const changes = { status: 'failed', attempts,
+                next_attempt_at: Math.max(backoffFor(attempts), serverWait ? Date.now() + serverWait : 0),
+                last_error: String(receipt.reason || outcome || 'retryable_failure').slice(0, 300) };
+              if (serverWait > 0) changes.server_cooldown_until = Date.now() + serverWait;
+              if (await MTK.Store.updateOutboxIfCurrent(entry, changes)) failed += 1;
+            }
+          }
+          sent += acknowledged;
+          if (unacknowledged) await event('crm_sync_unacknowledged', { count: unacknowledged });
+          await event('crm_sync', { sent: acknowledged, rejected, inserted: result.inserted, duplicates: result.duplicates, receipts_mode: 'per_item' });
+        } else if (result.skipped_rows.length && canMatchSkippedByURL(batch)) {
+          // Old server, but its skipped rows are identified by URL: acknowledge exactly
+          // the rows it stored and show each skipped row its real CRM reason, instead of
+          // pretending the batch was saved (plan §9.3).
+          const skipped = new Map(result.skipped_rows.map((row) => [String(row.url || ''), row.reason || '']));
+          let acknowledged = 0;
+          for (const entry of batch) {
+            const url = String(entry.payload?.url || '');
+            if (skipped.has(url)) {
+              const attempts = Number(entry.attempts || 0) + 1;
+              if (await MTK.Store.updateOutboxIfCurrent(entry, { status: 'failed', attempts,
+                next_attempt_at: backoffFor(attempts),
+                last_error: `crm_skipped: ${String(skipped.get(url)).slice(0, 200)}`.slice(0, 300) })) failed += 1;
+            } else if (await MTK.Store.updateOutboxIfCurrent(entry, { status: 'sent', sent_at: Date.now(), last_error: '', receipts_mode: 'legacy' })) {
+              acknowledged += 1;
+            }
+          }
+          sent += acknowledged;
+          await event('crm_sync', { sent: acknowledged, failed: batch.length - acknowledged, inserted: result.inserted, duplicates: result.duplicates, skipped: result.skipped_rows.length, receipts_mode: 'legacy' });
+        } else if (result.skipped > 0) {
+          // The old server skipped rows it cannot identify (or shares empty URLs), so
+          // nothing in this batch may be marked sent: a batch ack is not a per-row ack.
+          // The scheduled resend is safe — client_ref makes every row an upsert.
+          throw new MTK.Sync.SyncError(`legacy_server_skipped_rows: this CRM reports no per-item receipts and skipped ${result.skipped} row(s)`, 0, null);
+        } else {
+          let acknowledged = 0;
+          for (const entry of batch) {
+            if (await MTK.Store.updateOutboxIfCurrent(entry, { status: 'sent', sent_at: Date.now(), last_error: '', receipts_mode: 'legacy' })) acknowledged += 1;
+          }
+          sent += acknowledged;
+          await event('crm_sync', { sent: acknowledged, inserted: result.inserted, duplicates: result.duplicates, receipts_mode: 'legacy' });
         }
-        sent += acknowledged;
-        await event('crm_sync', { sent: acknowledged, inserted: result.inserted, duplicates: result.duplicates });
       } catch (error) {
         const authProblem = error?.status === 401 || error?.status === 403;
+        const cooldownUntil = Number(error?.retryAfterMs || 0) > 0 ? Date.now() + Number(error.retryAfterMs) : 0;
         let appliedFailures = 0;
         for (const entry of batch) {
           const attempts = Number(entry.attempts || 0) + 1;
           const throttled = error?.status === 429;
-          if (await MTK.Store.updateOutboxIfCurrent(entry, {
+          const changes = {
             status: authProblem ? 'auth_error' : 'failed',
             attempts,
             next_attempt_at: Date.now() + (MTK.Sync.backoffMs ? MTK.Sync.backoffMs(attempts, throttled) : 5 * 60_000),
             last_error: String(error?.message || error).slice(0, 300)
-          })) appliedFailures += 1;
+          };
+          if (cooldownUntil) changes.server_cooldown_until = cooldownUntil;
+          if (await MTK.Store.updateOutboxIfCurrent(entry, changes)) appliedFailures += 1;
         }
         failed += appliedFailures;
-        await event('crm_sync_failed', { count: appliedFailures, http: error?.status || 0, error: String(error?.message || error).slice(0, 300) });
+        await event('crm_sync_failed', { count: appliedFailures, http: error?.status || 0, error: String(error?.message || error).slice(0, 300), ...(cooldownUntil ? { cooldown_ms: Number(error.retryAfterMs) } : {}) });
         // Auth problems (and dead networks) fail every later batch the same way — stop.
         break;
       }
     }
-    return { ok: true, sent, failed };
+    return { ok: true, sent, failed, rejected, receipts_mode: receiptsMode };
   }
   function searchUrl(job) {
     // The real Maps search surface (Eclair's verified URL): all results live in a
@@ -1271,7 +1371,14 @@ if (typeof importScripts === 'function') importScripts(
         // Bulk hand-off: every lead with a usable contact channel, DNC-filtered.
         const [leads, local] = await Promise.all([MTK.Store.getAll('leads'), chromeApi.storage.local.get(['settings'])]);
         const dnc = local.settings?.doNotContact || [];
-        const keys = leads.filter((lead) => (lead.phone_e164 || lead.email) && !(typeof MTK.dncMatch === 'function' && MTK.dncMatch(lead, dnc))).map((lead) => String(lead.lead_key || ''));
+        // Rows the CRM rejected stay in human review: a bulk hand-off must not resurrect
+        // them. Re-syncing a specific lead one by one stays a deliberate human decision.
+        const rejectedKeys = new Set((await MTK.Store.getAll('outbox'))
+          .filter((entry) => entry?.status === 'rejected').map((entry) => String(entry.lead_key || '')));
+        const keys = leads
+          .filter((lead) => (lead.phone_e164 || lead.email) && !(typeof MTK.dncMatch === 'function' && MTK.dncMatch(lead, dnc)))
+          .map((lead) => String(lead.lead_key || ''))
+          .filter((key) => !rejectedKeys.has(key));
         const queued = await queueForSync(keys);
         const drained = await drainOutbox({ force: true });
         return sendResponse({ ok: true, queued, ...drained });
@@ -1282,7 +1389,13 @@ if (typeof importScripts === 'function') importScripts(
         return sendResponse({
           ok: true, leads,
           // Per-lead sync badges; payload is dropped — the dashboard only needs status.
-          outbox: outbox.map(({ lead_key, status, attempts, last_error, sent_at, next_attempt_at }) => ({ lead_key, status, attempts, last_error, sent_at, next_attempt_at })),
+          // Receipt fields let the board show CRM truth: rejection reasons, review flags
+          // and the CRM's own row reference/revision (plan §9.3).
+          outbox: outbox.map(({ lead_key, status, attempts, last_error, sent_at, next_attempt_at,
+            needs_review, crm_ref, crm_revision, receipts_mode, server_cooldown_until }) =>
+            ({ lead_key, status, attempts, last_error, sent_at, next_attempt_at,
+              needs_review: needs_review || false, crm_ref: crm_ref || '', crm_revision: crm_revision ?? null,
+              receipts_mode: receipts_mode || '', server_cooldown_until: Number(server_cooldown_until || 0) })),
           doNotContact: local.settings?.doNotContact || []
         });
       }

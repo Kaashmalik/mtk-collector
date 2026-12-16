@@ -781,8 +781,8 @@ Warnings: parser drift, feed timeout, growing enrichment queue, oldest pending a
 - [ ] Prove ownership/restart/cancellation recovery. *(Durable engine with run fencing implemented and covered by Node regressions, see §15.5; real-Chrome restart/worker-kill acceptance pending.)*
 - [ ] Separate discovery/enrichment with resource bounds. *(Website queue, cache, backpressure, readiness and branch-safe identity implemented with Node regressions, see §15.5; dedicated detail tab and real-Chrome slow-site/stuck-spinner drills pending.)*
 - [ ] Approve catalog, keyword packs, source scope and UI terminology. *(Validated catalog snapshot, reviewed audience packs, deterministic bounded suggestions and the sidepanel suggestion flow implemented with Node regressions, see §15.5; final terminology/claims sign-off remains an owner approval.)*
-- [ ] Preserve structured evidence and client/partner purpose through CRM.
-- [ ] Add revision acknowledgements and protected updates.
+- [ ] Preserve structured evidence and client/partner purpose through CRM. *(Extension-side fidelity implemented with Node regressions — versioned envelope, per-item receipts, rejection/review routing, honest counts, see §15.5; CRM-side persistence, promotion and board work remains pending in mtkcodex.)*
+- [ ] Add revision acknowledgements and protected updates. *(Extension-side receipt/revision protocol implemented with Node regressions, see §15.5: per-lead data revisions on the wire, only acknowledged revisions marked sent, stale-revision/protected-field rejections routed to review instead of retry, Retry-After cooldowns manual drains cannot bypass; CRM-side safe-update logic remains pending in mtkcodex.)*
 - [ ] Add organic Search only after parser/safety gates.
 - [ ] Add approved list imports and CRM referrals without prohibited scraping.
 - [ ] Prove dashboard scale/accessibility and correct exports.
@@ -932,6 +932,40 @@ InstalEase's Live label with a dead URL) instead of presenting them as live.
 `node --test`: **137 passed, 0 failed** (8 new Phase 4 tests in
 `tests/plan-phase4.test.js`). Owner approval of final wording/claims and
 CRM-side refresh tooling remain pending.
+
+**16 December 2026 — extension-side Phase 5 (CRM fidelity), local working-tree
+implementation.** Read the real CRM contract read-only (`mtkcodex/src/app/api/
+capture/route.ts`, `src/lib/raw-leads.ts`, `src/lib/capture-v2.ts`) before
+implementing, and verified compatibility both ways: the CRM's
+`parseCaptureRequest`/`parseMaps` ignore unknown fields, so the new additive
+versioned envelope (`schema_version: 2`, `client_family: 'collector'`,
+collector version, catalog/pack/rules source versions, `receipts_requested`)
+and the new `maps.revision` field are safe against the live server, whose
+actual response shape drove the fallback design. The outbox drain now speaks
+per-item delivery receipts: only a receipt acknowledges a row (HTTP 200 alone
+is not), `created`/`updated`/`already_current` mark sent with the CRM's row
+reference and revision, `rejected` is terminal — the reason is kept with a
+`needs_review` flag, never retried, and excluded from bulk SYNC_ALL (explicit
+per-lead re-sync stays a human decision) — and `retryable_failure` rides the
+existing backoff ladder, honoring a receipt-level `retry_after_ms`. Old servers
+get an explicit `legacy` compatibility mode recorded per entry and event: rows
+they skip are identified by URL (their real wire shape `skipped:
+[{url, reason}]`) and keep the CRM's own reason while the rest is
+acknowledged; skips that cannot be attributed fail the whole batch — skipped
+rows are never claimed as saved. A server-directed `Retry-After` cooldown is
+recorded per entry and cannot be bypassed by forced manual drains. Every lead
+write stamps a new immutable data revision, which travels in each sync item.
+Collector-version reporting is fixed end to end (`collectorVersion` flows
+through CRM_TEST to the sidepanel; the CRM already exposes it on GET
+/api/capture). Sync counts are honest everywhere: `countOutbox`, `GET_STATE`,
+`SYNC_ALL` and the `LIST_LEADS` dashboard projection expose `rejected` and
+`needs_review`/`crm_ref`/`crm_revision`/`receipts_mode` per lead, with
+payloads still never leaving the worker. `node --test`: **143 passed,
+0 failed** (6 new tests in `tests/plan-phase5.test.js`, plus three
+`phase6.test.js` count assertions updated for the new `rejected` counter).
+CRM-side schema/migrations, receipt storage, safe updates, promotion and
+RawLeadsBoard display remain pending work in mtkcodex; nothing here modifies
+that repo.
 
 
 

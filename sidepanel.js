@@ -198,7 +198,7 @@ setInterval(() => {
     crmStatus.textContent = 'Syncing…';
     const result = await request('SYNC_ALL');
     crmStatus.textContent = result?.ok
-      ? `Queued ${result.queued} leads · sent ${result.sent}${result.failed ? ` · ${result.failed} failed (will retry with backoff)` : ''}.`
+      ? `Queued ${result.queued} leads · sent ${result.sent}${result.failed ? ` · ${result.failed} failed (will retry with backoff)` : ''}${result.rejected ? ` · ${result.rejected} rejected by the CRM (needs review)` : ''}.`
       : `Sync failed: ${result?.error || 'unknown error'}`;
   });
   countrySelect.addEventListener('change', updateCities);
