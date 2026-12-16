@@ -8,7 +8,7 @@ if (typeof importScripts === 'function') importScripts(
 
 (() => {
   const ALARM_NAME = 'mtk-collector-tick';
-  const VERSION = '1.1.0'; // keep in sync with manifest.json
+  const VERSION = '1.2.0'; // keep in sync with manifest.json
   const chromeApi = globalThis.chrome;
   const ownerPrefix = `worker-${crypto.randomUUID()}`;
   const bootAt = Date.now();

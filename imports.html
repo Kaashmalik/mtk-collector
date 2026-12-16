@@ -1,9 +1,13 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Reviewed list import — MTK Collector</title><link rel="stylesheet" href="dashboard.css"></head>
+<title>Reviewed list import — MTK Collector</title><link rel="stylesheet" href="theme.css"><script src="theme.js"></script><link rel="stylesheet" href="dashboard.css"></head>
 <body><main style="padding:24px">
 <h1>Reviewed list import</h1>
+<div class="appearance" aria-label="Appearance">
+<label>Appearance <select data-theme-choice><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+<label>Accent <select data-accent-choice><option value="teal">Teal</option><option value="blue">Blue</option><option value="violet">Violet</option></select></label>
+</div>
 <p>No external list is approved by default. Owner-reviewed license evidence must be added to the bundled source registry first. This page never fetches a directory or grants outreach consent.</p>
 <label><input id="enabled" type="checkbox"> Enable approved list file imports</label>
 <p><label>Approved source <select id="source"></select></label></p>

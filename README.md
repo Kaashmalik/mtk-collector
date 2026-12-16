@@ -116,7 +116,7 @@ No npm packages are required. Run from the repository root:
 node --test
 ```
 
-Current checked result: **166 passed, 0 failed** on Node v24.19.0. Suites cover safety, durable execution, enrichment, catalog/campaigns, CRM receipts, organic Search, approved-list imports and cursor-based dashboard paging. Passing tests do not establish live Google parser accuracy or live collection results.
+Current checked result: **168 passed, 0 failed** on Node v24.19.0. Suites cover safety, durable execution, enrichment, catalog/campaigns, CRM receipts, organic Search, approved-list imports, cursor-based dashboard paging and appearance preferences. Passing tests do not establish live Google parser accuracy or live collection results.
 
 ### Optional native-browser fixture smoke
 
@@ -149,6 +149,11 @@ import check). This is a local fixture measurement, not a field-pilot result.
   lead-derived tiles are explicitly page-scoped, not global totals.
 
 ## 📌 Roadmap and known gaps
+
+- **1.2.0 update:** shared system/light/dark themes and teal/blue/violet accents;
+  compact checkboxes; generated runtime snapshot; review-first CRM country routing
+  (requires migration 0041). See [audit handoff](docs/2026-12-16-AUDIT-HANDOFF.md)
+  for all unresolved findings, including the unverified live-Chrome scrolling report.
 
 - ✅ Phases A–E: collection pipeline, robustness (challenge UX, pacing, keep-alive, store performance), dashboard/sidepanel v2, CRM sync + campaigns + compliance unification, packaging and version handshake.
 - ⏳ **Live validation:** real saved-page fixtures beyond the synthetic set, a 40-lead pilot, worker-kill recovery, and country pilots remain pending manual Chrome runs.

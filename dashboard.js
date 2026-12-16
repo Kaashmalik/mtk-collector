@@ -232,6 +232,7 @@ function svg(tag, attrs = {}, text = '') {
   return node;
 }
 function barChartDay(container) {
+  if (!state.leads.length) { emptyChart(container); return; }
   const days = new Map();
   for (let offset = 13; offset >= 0; offset -= 1) {
     const day = new Date(Date.now() - offset * 86_400_000).toISOString().slice(0, 10);
@@ -269,6 +270,7 @@ function hbarChart(container, entries, colorFor = () => 'currentColor') {
 }
 function renderCharts() {
   barChartDay($id('chart-leads-day'));
+  if (!state.leads.length) { emptyChart($id('chart-tiers')); emptyChart($id('chart-industries')); return; }
   const tiers = ['A', 'B', 'C'];
   const tierEntries = [...tiers.map((tier) => [tier, state.leads.filter((lead) => lead.lead_tier === tier).length]), ['—', state.leads.filter((lead) => !lead.lead_tier).length]].filter(([, count]) => count > 0);
   hbarChart($id('chart-tiers'), tierEntries.length ? tierEntries : [['no leads yet', 0]], (tier) => tier === 'A' ? 'var(--green)' : tier === 'C' ? 'var(--amber)' : 'var(--accent)');
@@ -276,6 +278,12 @@ function renderCharts() {
   for (const lead of state.leads) { const key = lead.category || 'Uncategorized'; byCategory.set(key, (byCategory.get(key) || 0) + 1); }
   const topCategories = [...byCategory.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
   hbarChart($id('chart-industries'), topCategories.length ? topCategories : [['no leads yet', 0]]);
+}
+function emptyChart(container) {
+  const message = document.createElement('p');
+  message.className = 'chart-empty';
+  message.textContent = 'No leads on this page yet. Add a collection job to get started.';
+  container.replaceChildren(message);
 }
 
 // --- drawer ------------------------------------------------------------------------
@@ -508,12 +516,6 @@ document.querySelectorAll('.tab').forEach((tab, index) => tab.addEventListener('
   else return;
   event.preventDefault(); tabs[next].focus(); tabs[next].click();
 }));
-$id('theme').addEventListener('click', () => {
-  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-  document.documentElement.dataset.theme = next;
-  localStorage.setItem('mtk-theme', next);
-});
-document.documentElement.dataset.theme = localStorage.getItem('mtk-theme') || 'light';
 
 let savedViews = [];
 async function loadViews() {

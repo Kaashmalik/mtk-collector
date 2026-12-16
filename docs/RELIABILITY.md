@@ -1,5 +1,9 @@
 # Reliability notes
 
+**Current audit / open issues:** [16 December handoff](2026-12-16-AUDIT-HANDOFF.md).
+Earlier implementation logs are not full acceptance: the live scrolling/cleanup
+investigation and the listed CRM/security gates remain open.
+
 MTK Collector is a fresh browser-only implementation. It adopts only the generic
 scheduler, lease/heartbeat, tab-pool, cooldown, Start/Stop, wait-for-condition,
 place-identifier, pagination, and block-detection concepts from the inspected

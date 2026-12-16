@@ -1,12 +1,4 @@
 /* Dashboard theme — same tokens as sidepanel.css, extended for the full-page layout. */
-:root {
-  --bg: #f8f9fa; --card: #ffffff; --line: #dadce0; --text: #202124; --muted: #5f6368;
-  --accent: #155fbe; --accent-soft: #e8f0fe; --amber: #805000; --green: #188038; --red: #b3261e;
-}
-:root[data-theme='dark'] {
-  --bg: #101418; --card: #1b2026; --line: #333a42; --text: #e8eaed; --muted: #9aa0a6;
-  --accent: #8ab4f8; --accent-soft: #22303f; --amber: #fbbf24; --green: #81c995; --red: #f28b82;
-}
 * { box-sizing: border-box; }
 body { margin: 0; padding: 18px; color: var(--text); background: var(--bg); font: 14px/1.5 system-ui, sans-serif; }
 h1, h2, h3, p { margin: 0 0 8px; }
@@ -18,8 +10,7 @@ header.top { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-b
 .status { font-weight: 600; }
 .status.running { color: var(--green); } .status.paused { color: var(--amber); } .status.idle { color: var(--muted); }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
-button { min-height: 40px; padding: 5px 14px; border: 0; border-radius: 6px; color: #fff; background: var(--accent); font: inherit; cursor: pointer; }
-:root[data-theme='dark'] button { color: #101418; }
+button { min-height: 40px; padding: 5px 14px; border: 0; border-radius: 6px; color: var(--on-accent); background: var(--accent); font: inherit; cursor: pointer; }
 :root[data-theme='dark'] .tab, :root[data-theme='dark'] .ghost { color: var(--accent); }
 [hidden] { display: none !important; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
@@ -47,6 +38,7 @@ nav.tabs { display: flex; gap: 4px; padding: 6px; margin-bottom: 14px; }
 .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
 .chart-card { border: 1px solid var(--line); border-radius: 10px; background: var(--card); padding: 10px 12px; }
 .chart svg { width: 100%; height: 130px; display: block; }
+.chart-empty { min-height: 130px; display: grid; place-items: center; color: var(--muted); font-size: 13px; text-align: center; padding: 14px; }
 
 .filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; padding: 12px 14px; }
 label { display: grid; gap: 4px; margin: 0; font-size: 12px; color: var(--muted); }

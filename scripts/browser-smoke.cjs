@@ -80,9 +80,9 @@ const server = http.createServer((req, res) => {
     await page.locator('#view-name').fill('Lahore view');
     await page.locator('#save-view').click();
     await page.waitForFunction(() => document.querySelectorAll('#saved-view option').length === 2);
-    await page.locator('#theme').click();
+    await page.locator('[data-theme-choice]').selectOption('dark');
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
-    await page.locator('#theme').click();
+    await page.locator('[data-theme-choice]').selectOption('light');
     assert.equal(await page.locator('html').getAttribute('data-theme'), 'light');
     for (const script of ['lib/phone-rules.js', 'lib/compliance.js', 'lib/parse-search.js', 'lib/parse-list.js'])
       await page.addScriptTag({ url: `http://127.0.0.1:${server.address().port}/${script}` });

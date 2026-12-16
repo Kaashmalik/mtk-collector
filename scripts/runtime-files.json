@@ -1,0 +1,13 @@
+[
+  "manifest.json", "background.js", "shared.js", "content.js",
+  "sidepanel.html", "sidepanel.js", "sidepanel.css",
+  "dashboard.html", "dashboard.js", "dashboard.css",
+  "imports.html", "imports.js", "theme.js", "theme.css", "offscreen.html", "offscreen.js",
+  "config/campaigns.json", "config/catalog.json", "config/industries.json", "config/locations.json",
+  "config/packs.json", "config/scoring.json", "config/sources.json",
+  "icons/icon16.png", "icons/icon32.png", "icons/icon48.png", "icons/icon128.png", "icons/ui.svg",
+  "lib/campaign.js", "lib/compliance.js", "lib/dedupe.js", "lib/export.js", "lib/guard.js",
+  "lib/normalize.js", "lib/parse-card.js", "lib/parse-list.js", "lib/parse-panel.js",
+  "lib/parse-search.js", "lib/parse-website.js", "lib/phone-rules.js", "lib/queue.js",
+  "lib/score.js", "lib/selectors.js", "lib/store.js", "lib/sync.js"
+]

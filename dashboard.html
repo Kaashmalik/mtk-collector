@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MTK Collector — Dashboard</title>
+  <link rel="stylesheet" href="theme.css">
+  <script src="theme.js"></script>
   <link rel="stylesheet" href="dashboard.css">
 </head>
 <body>
@@ -16,7 +18,10 @@
       <button id="refresh" type="button"><svg class="icon" aria-hidden="true"><use href="icons/ui.svg#refresh"></use></svg> Refresh</button>
       <a href="imports.html">Approved list import</a>
       <button id="copy-diagnostics" type="button">Copy diagnostics</button>
-      <button id="theme" type="button">Theme</button>
+      <div class="appearance" aria-label="Appearance">
+        <label>Appearance <select data-theme-choice><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+        <label>Accent <select data-accent-choice><option value="teal">Teal</option><option value="blue">Blue</option><option value="violet">Violet</option></select></label>
+      </div>
     </div>
   </header>
 

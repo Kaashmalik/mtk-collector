@@ -2,7 +2,7 @@
 
 **Date:** 16 December 2026 (2026-12-16)
 **Owner:** MTK Codex
-**Status:** Implementation in progress; extension-side Phase 1 changes have automated regression coverage (see §15.5). Browser and CRM acceptance gates remain open.
+**Status:** Partial implementation with source regressions through Phase 8; not complete acceptance or release approval. See [current audit and remaining issues](2026-12-16-AUDIT-HANDOFF.md), including live Chrome scrolling/cleanup, CRM receipt/evidence and security gaps.
 **Core stack:** Google Maps + Google Search + first-party business websites + approved industry lists + CRM referrals.
 
 ## Contents
@@ -1068,6 +1068,23 @@ validation, a screen-reader/complete WCAG audit, or a representative field pilot
 Phase 9, live collection/release/deployment, real source approvals and CRM-side work
 remain outside this run.
 
+**16 December 2026 — 1.2.0 scoped geography/appearance update and audit handoff.**
+User chose review-first, not automatic sales-lead creation. CRM code now preserves
+Collector business geography/fractional coordinates and supports Pakistan /
+International / Unknown-country Raw Leads filters with scoped review-state counts.
+Explicit promotion preserves city/region/country for existing Leads views; raw
+qualification does not invent sales interest or consent. New migration 0041 is
+added, not applied. Family-aware token/version display keeps the separate admin
+MTK Capture extension distinct. Canonical Collector gains shared appearance
+preferences, compact checkbox sizing, clearer empty charts and an explicit 45-file
+snapshot generator. Source/snapshot/handshake version is 1.2.0.
+Node **168 passed, 0 failed**; CRM **1,115 passed**, TypeScript clean; native
+Chrome localhost fixture smoke and runtime parity check pass. Live installed Chrome
+logs were unavailable: the user's scrolling report is documented, not claimed fixed.
+Full findings/phase status/rollout checklist are in the audit handoff and sibling
+`mtkcodex/docs/2026-12-16-COLLECTOR-CRM-AUDIT.md`. No production migration,
+deployment or live collection was performed.
+
 ## 16. References
 
 ### Local sources inspected for this plan
@@ -1095,4 +1112,4 @@ Chrome offscreen API: https://developer.chrome.com/docs/extensions/reference/api
 
 ---
 
-**Prepared:** 16 December 2026. **Implementation status:** extension Phase 1, Phase 2 (durable engine) and Phase 3 (enrichment queue, readiness, branch-safe identity) changes and Node regressions implemented locally; browser/CRM gates pending. **Next recommended action:** review the diff and complete offline Chrome acceptance (including restart/worker-kill exercises) before advancing further.
+**Prepared:** 16 December 2026. **Implementation status:** partial implementation with source regressions through Phase 8; scoped 1.2.0 CRM geography/appearance update added. **Next action:** follow the current audit handoff; resolve safety/contract findings, apply approved migrations, investigate live scrolling and complete real MV3/pilot acceptance. Do not treat implementation commits as release sign-off.
