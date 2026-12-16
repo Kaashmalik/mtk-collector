@@ -203,6 +203,64 @@ setInterval(() => {
   });
   countrySelect.addEventListener('change', updateCities);
   updateCities();
+  // --- Guided suggestions (lead-engine plan §5.1): reviewed packs, editable chips ---
+  const suggestSelect = document.getElementById('suggest-offering');
+  const suggestMode = document.getElementById('suggest-mode');
+  const suggestChips = document.getElementById('suggest-chips');
+  const suggestNotes = document.getElementById('suggest-notes');
+  const confirmButton = document.getElementById('confirm-campaign');
+  let suggestedQueries = [];
+  try {
+    const catalog = await (await fetch(chrome.runtime.getURL('config/catalog.json'))).json();
+    suggestSelect.replaceChildren(new Option('Choose an offering…', ''),
+      ...catalog.offerings.filter((offering) => offering.sales_eligible).map((offering) => {
+        const option = new Option(`${offering.name} (${offering.status})`, offering.id);
+        option.title = offering.unsupported_maps || '';
+        return option;
+      }));
+  } catch (_) { /* suggestions stay empty; the manual form still works */ }
+  document.getElementById('suggest-searches').addEventListener('click', async () => {
+    const city = locations.cities.find((entry) => entry.id === citySelect.value);
+    if (!suggestSelect.value || !city) { suggestNotes.textContent = 'Choose an offering and a city first.'; return; }
+    suggestedQueries = [];
+    confirmButton.hidden = true;
+    suggestChips.replaceChildren();
+    suggestNotes.textContent = 'Suggesting…';
+    const result = await request('SUGGEST_QUERIES', { offeringId: suggestSelect.value, cityId: city.id, mode: suggestMode.value });
+    if (!result?.ok) { suggestNotes.textContent = result?.reason || 'Suggestions are unavailable right now.'; return; }
+    suggestedQueries = result.queries || [];
+    suggestChips.replaceChildren(...suggestedQueries.map((query, index) => {
+      const label = document.createElement('label');
+      label.className = 'preset';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = true;
+      checkbox.dataset.index = String(index);
+      const text = document.createElement('span');
+      text.textContent = query.keyword;
+      label.title = query.reason || '';
+      label.append(checkbox, text);
+      return label;
+    }));
+    const notes = [];
+    if (result.offering?.claims_notes) notes.push(result.offering.claims_notes);
+    if (result.warnings?.length) notes.push(...result.warnings);
+    if (result.exclusions?.length) notes.push(`Fit filters — not suitable without review: ${result.exclusions.join('; ')}`);
+    if (result.qualifications?.length) notes.push(`Qualification questions: ${result.qualifications.join(' ')}`);
+    suggestNotes.textContent = notes.join(' ');
+    confirmButton.hidden = !suggestedQueries.length;
+  });
+  confirmButton.addEventListener('click', async () => {
+    const city = locations.cities.find((entry) => entry.id === citySelect.value);
+    const chosen = [...suggestChips.querySelectorAll('input:checked')].map((input) => suggestedQueries[Number(input.dataset.index)]).filter(Boolean);
+    if (!chosen.length || !city) { suggestNotes.textContent = 'Tick at least one keyword.'; return; }
+    const jobs = chosen.map((query) => ({ keyword: query.keyword, city: city.name, region: city.region, cc: city.country,
+      target: Number(document.getElementById('target').value) || 60 }));
+    const queued = await request('ADD_JOBS', { jobs });
+    suggestNotes.textContent = queued?.ok ? `Queued ${jobs.length} job${jobs.length === 1 ? '' : 's'}.` : 'Queueing failed — try again.';
+    confirmButton.hidden = true;
+    await refresh();
+  });
   await refresh();
 })();
 document.getElementById('open-dashboard').addEventListener('click', () => { window.open(chrome.runtime.getURL('dashboard.html'), '_blank'); });

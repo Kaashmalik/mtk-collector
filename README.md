@@ -116,7 +116,7 @@ No npm packages are required. Run from the repository root:
 node --test
 ```
 
-Current checked result: **129 passed, 0 failed** on Node v24.19.0 (re-verified after applying the Phase 3 patch; originally checked on Node v22.23.5) (Phase 1 safety regressions, Phase 2 durable-engine regressions and Phase 3 enrichment regressions — website queue, cache, backpressure, end-of-list final extraction, stuck-spinner pause, branch-safe identity; Phase 2 also covers run fencing, atomic lead/counter commits, restart reconciliation, single-flight scheduling; browser-correct fixture tag names, feed-loop termination, challenge flow, pacing, store/outbox, transaction-abort rollback, sync serialization and stale-snapshot protection, export gates, compliance, campaign config, manifest/handshake parity). Passing tests do not establish live Google parser accuracy or live collection results.
+Current checked result: **137 passed, 0 failed** on Node v24.19.0 (Phase 1 safety regressions, Phase 2 durable-engine regressions, Phase 3 enrichment regressions — website queue, cache, backpressure, end-of-list final extraction, stuck-spinner pause, branch-safe identity; Phase 4 catalog/pack regressions — deterministic bounded suggestions, stale/expired refusals, unsupported-source explanations; browser-correct fixture tag names, feed-loop termination, challenge flow, pacing, store/outbox, transaction-abort rollback, sync serialization and stale-snapshot protection, export gates, compliance, campaign config, manifest/handshake parity). Passing tests do not establish live Google parser accuracy or live collection results.
 
 ## 📌 Roadmap and known gaps
 

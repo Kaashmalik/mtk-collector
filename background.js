@@ -3,7 +3,7 @@
 if (typeof importScripts === 'function') importScripts(
   'lib/normalize.js', 'lib/phone-rules.js', 'lib/selectors.js', 'lib/parse-card.js',
   'lib/dedupe.js', 'lib/queue.js', 'lib/guard.js', 'lib/compliance.js', 'lib/parse-panel.js',
-  'lib/score.js', 'lib/export.js', 'lib/store.js', 'lib/sync.js'
+  'lib/score.js', 'lib/export.js', 'lib/store.js', 'lib/sync.js', 'lib/campaign.js'
 );
 
 (() => {
@@ -31,14 +31,24 @@ if (typeof importScripts === 'function') importScripts(
   let websiteSequence = 0;
   let industriesPromise;
   let scoringConfigPromise;
+  const campaignConfigPromises = new Map();
   const dailyKey = () => `daily-${new Date().toISOString().slice(0, 10)}`;
   async function getConfig(filename, kind) {
     if (kind === 'industries') {
       industriesPromise ||= fetch(chromeApi.runtime.getURL(filename)).then((response) => response.json());
       return industriesPromise;
     }
-    scoringConfigPromise ||= fetch(chromeApi.runtime.getURL(filename)).then((response) => response.json());
-    return scoringConfigPromise;
+    if (kind === 'scoring') {
+      scoringConfigPromise ||= fetch(chromeApi.runtime.getURL(filename)).then((response) => response.json());
+      return scoringConfigPromise;
+    }
+    // Campaign configs (catalog/packs/locations) are each fetched once per worker life.
+    let promise = campaignConfigPromises.get(filename);
+    if (!promise) {
+      promise = fetch(chromeApi.runtime.getURL(filename)).then((response) => response.json());
+      campaignConfigPromises.set(filename, promise);
+    }
+    return promise;
   }
   async function scoreLead(lead) {
     const [industries, scoring] = await Promise.all([getConfig('config/industries.json', 'industries'), getConfig('config/scoring.json', 'scoring')]);
@@ -1202,6 +1212,18 @@ if (typeof importScripts === 'function') importScripts(
         await event('job_retried', { job_key: String(message.jobKey) });
         if (updated) await drive();
         return sendResponse({ ok: Boolean(updated) });
+      }
+      if (message.type === 'SUGGEST_QUERIES') {
+        await bootReady;
+        if (typeof MTK.suggestSearches !== 'function') return sendResponse({ ok: false, queries: [], reason: 'campaign_intelligence_unavailable' });
+        const [catalog, packs, locations] = await Promise.all([
+          getConfig('config/catalog.json', 'catalog'), getConfig('config/packs.json', 'packs'), getConfig('config/locations.json', 'campaign-locations')
+        ]);
+        return sendResponse(await MTK.suggestSearches({
+          catalog, packs: packs.packs || [], cities: locations.cities || [],
+          offeringId: String(message.offeringId || ''), cityId: String(message.cityId || ''),
+          mode: String(message.mode || 'balanced'), maxQueries: Number(message.maxQueries)
+        }));
       }
       if (message.type === 'ADD_JOBS') {
         await bootReady;

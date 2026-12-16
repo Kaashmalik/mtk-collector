@@ -780,7 +780,7 @@ Warnings: parser drift, feed timeout, growing enrichment queue, oldest pending a
 - [ ] Correct browser parsing, download, backup and pending-work safety. *(Extension changes and Node tests implemented; real Chrome acceptance pending, see §15.5.)*
 - [ ] Prove ownership/restart/cancellation recovery. *(Durable engine with run fencing implemented and covered by Node regressions, see §15.5; real-Chrome restart/worker-kill acceptance pending.)*
 - [ ] Separate discovery/enrichment with resource bounds. *(Website queue, cache, backpressure, readiness and branch-safe identity implemented with Node regressions, see §15.5; dedicated detail tab and real-Chrome slow-site/stuck-spinner drills pending.)*
-- [ ] Approve catalog, keyword packs, source scope and UI terminology.
+- [ ] Approve catalog, keyword packs, source scope and UI terminology. *(Validated catalog snapshot, reviewed audience packs, deterministic bounded suggestions and the sidepanel suggestion flow implemented with Node regressions, see §15.5; final terminology/claims sign-off remains an owner approval.)*
 - [ ] Preserve structured evidence and client/partner purpose through CRM.
 - [ ] Add revision acknowledgements and protected updates.
 - [ ] Add organic Search only after parser/safety gates.
@@ -911,6 +911,28 @@ two-tab budget and needs measurement in real Chrome, §15.2), and real-Chrome
 drills for a slow site, a stuck spinner, a no-results search and a single-place
 search. CRM-side display of `related_leads` and website enrichment state belongs
 to the RawLeadsBoard work in mtkcodex.
+
+**16 December 2026 — extension-side Phase 4 (catalog/smart campaigns), local
+working-tree implementation.** Read the CRM inputs (products.ts,
+CLAIMS_REGISTER.md, §4 of this plan) without modifying the CRM repo and
+generated a validated collector snapshot: `config/catalog.json` (versioned,
+provenance-carrying, stale-after-90-days) plus `config/packs.json` (12 reviewed
+audience packs with qualification questions, fit-filter exclusions and sources).
+`lib/campaign.js` is a local deterministic suggestion engine — pure, reviewed
+logic, not AI: modes (Discover/Balanced/Deep), user-capped and hard-capped
+(12/40) query generation, Unicode/case/spacing keyword folding, stable query
+ids, per-query pack/offering/purpose/source metadata, overlap and
+out-of-market warnings, and explicit refusals for stale packs, expired
+approvals and offerings without a Maps lane (the downloader stays
+informational; service lanes explain why Maps is a poor source instead of
+inventing keywords). A `SUGGEST_QUERIES` background message serves the
+sidepanel's new "Suggest searches" flow with editable keyword chips; only the
+confirmed subset queues. The catalog records claims-register conflicts (e.g.
+InstalEase's Live label with a dead URL) instead of presenting them as live.
+`node --test`: **137 passed, 0 failed** (8 new Phase 4 tests in
+`tests/plan-phase4.test.js`). Owner approval of final wording/claims and
+CRM-side refresh tooling remain pending.
+
 
 
 ## 16. References
