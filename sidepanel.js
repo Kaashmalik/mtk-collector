@@ -25,17 +25,51 @@ async function refresh() {
   const state = await request('GET_STATE');
   if (!state?.ok) return;
   const running = state.running === true;
-  statusNode.textContent = running ? 'Running' : 'Ready';
+  const quiet = state.quiet === true;
+  statusNode.textContent = running ? (quiet ? 'Paused — outside collection hours' : 'Running') : 'Ready';
   startButton.disabled = running || state.counts.queued === 0;
   stopButton.disabled = !running;
   document.getElementById('counts').textContent = `${state.counts.leads} leads · ${state.counts.phones} phones · ${state.counts.websites} websites · ${state.counts.emails} emails · ${state.counts.queued} queued`;
   const guard = state.guard || {};
-  document.getElementById('guard').textContent = guard.stopForDay ? 'Stopped for today after two block pages.' : guard.cooldownUntil > Date.now() ? `Cooling down until ${new Date(guard.cooldownUntil).toLocaleTimeString()}` : guard.requiresHuman ? 'Resolve the open page yourself, then resume here.' : '';
+  lastGuard = guard;
+  document.getElementById('guard').textContent = guardText(guard);
+  const banner = document.getElementById('challenge-banner');
+  const goButton = document.getElementById('go-to-block');
+  const challenge = state.challenge;
+  if (guard.requiresHuman && challenge) {
+    const kindText = challenge.kind === 'consent' ? 'A Google consent page needs you in the collection tab.' : challenge.kind === 'rate_limited' ? 'Google is rate-limiting this profile right now.' : 'A Google CAPTCHA/block page needs you in the collection tab.';
+    banner.textContent = `${kindText}${challenge.solvedAt ? ' ✓ Solved detected — resume here once the cooldown ends.' : ''}${guard.cooldownUntil > Date.now() ? ` Cooldown ${formatRemaining(guard.cooldownUntil)} left.` : ''}`;
+    banner.hidden = false;
+    goButton.hidden = false;
+  } else {
+    banner.hidden = true;
+    goButton.hidden = true;
+  }
   document.getElementById('resume-block').disabled = !guard.requiresHuman || guard.cooldownUntil > Date.now() || (guard.stopForDay && guard.day === new Date().toISOString().slice(0, 10));
   const websiteEnabled = state.settings?.websiteEnrichment === true && await chrome.permissions.contains({ origins: ['https://*/*'] });
   document.getElementById('website-status').textContent = websiteEnabled ? 'On' : 'Off';
   document.getElementById('enable-websites').textContent = websiteEnabled ? 'Disable website enrichment' : 'Enable website enrichment';
+  const hours = state.settings?.activeHours || { enabled: false, start: '09:00', end: '21:00' };
+  document.getElementById('active-hours-enabled').checked = hours.enabled === true;
+  document.getElementById('active-start').value = hours.start || '09:00';
+  document.getElementById('active-end').value = hours.end || '21:00';
 }
+
+function formatRemaining(until) {
+  const seconds = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+  return seconds >= 60 ? `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s` : `${seconds}s`;
+}
+function guardText(guard) {
+  if (guard.stopForDay) return 'Stopped for today after two block pages.';
+  if (guard.cooldownUntil > Date.now()) return `Cooling down — ${formatRemaining(guard.cooldownUntil)} left.`;
+  if (guard.requiresHuman) return 'Resolve the open page yourself, then resume here.';
+  return '';
+}
+let lastGuard = null;
+// The cooldown line ticks every second without a full state refresh behind it.
+setInterval(() => {
+  if (lastGuard?.cooldownUntil > Date.now()) document.getElementById('guard').textContent = guardText(lastGuard);
+}, 1000);
 
 (async () => {
   locations = await (await fetch(chrome.runtime.getURL('config/locations.json'))).json();
@@ -67,6 +101,7 @@ startButton.addEventListener('click', async () => {
 });
 stopButton.addEventListener('click', async () => { await request('STOP'); await refresh(); });
 document.getElementById('resume-block').addEventListener('click', async () => { await request('RESUME_AFTER_HUMAN'); await refresh(); });
+document.getElementById('go-to-block').addEventListener('click', async () => { await request('GO_TO_BLOCKED_TAB'); });
 document.getElementById('export-csv').addEventListener('click', async () => {
   const includeUnverified = document.getElementById('include-unverified').checked;
   const result = await request('EXPORT_CSV', { includeUnverified });
@@ -108,5 +143,16 @@ document.getElementById('enable-websites').addEventListener('click', async () =>
   document.getElementById('website-status').textContent = !currentlyEnabled && granted ? 'On' : 'Off';
   await refresh();
 });
+async function saveActiveHours() {
+  const stored = await chrome.storage.local.get(['settings']);
+  const activeHours = {
+    enabled: document.getElementById('active-hours-enabled').checked,
+    start: document.getElementById('active-start').value || '09:00',
+    end: document.getElementById('active-end').value || '21:00'
+  };
+  await chrome.storage.local.set({ settings: { ...(stored.settings || {}), activeHours } });
+  document.getElementById('hours-status').textContent = activeHours.enabled ? `Collection limited to ${activeHours.start}–${activeHours.end} local time.` : 'Collection window disabled — runs any time.';
+}
+for (const id of ['active-hours-enabled', 'active-start', 'active-end']) document.getElementById(id).addEventListener('change', () => void saveActiveHours());
 chrome.storage.onChanged.addListener(() => void refresh());
 setInterval(() => void refresh(), 5000);

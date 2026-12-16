@@ -14,8 +14,10 @@ test('MV3 manifest has local-only required permissions and shell entrypoints', (
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.background.service_worker, 'background.js');
   assert.equal(manifest.side_panel.default_path, 'sidepanel.html');
-  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'tabs', 'scripting', 'sidePanel', 'offscreen', 'downloads', 'unlimitedStorage']);
+  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'tabs', 'scripting', 'sidePanel', 'offscreen', 'downloads', 'notifications', 'unlimitedStorage']);
   assert.ok(!JSON.stringify(manifest).match(/zyte|openai|facebook\.com|instagram\.com|linkedin\.com/i));
+  assert.ok(manifest.icons && manifest.icons['128'] === 'icons/icon128.png');
+  assert.equal(manifest.minimum_chrome_version, '114');
 });
 
 test('fake Chrome supports durable storage, alarm, and tab operations', async () => {
@@ -41,7 +43,7 @@ test('background responds to ping and creates its recurring alarm', async () => 
   const MTK = { createBackup: (data) => data, Store: { async getAll() { return []; } } };
   loadSource('background.js', { fake, globals: { MTK } });
   const response = await fake.chrome.runtime.sendMessage({ type: 'PING' });
-  assert.equal(JSON.stringify(response), JSON.stringify({ ok: true, version: '0.1.0' }));
+  assert.equal(JSON.stringify(response), JSON.stringify({ ok: true, version: '0.2.0' }));
   assert.equal((await fake.chrome.alarms.getAll())[0].name, 'mtk-collector-tick');
 });
 

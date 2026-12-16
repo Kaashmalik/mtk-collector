@@ -112,7 +112,8 @@ test('block detection applies the 15→30→60→120 ladder and stops on two blo
   assert.equal(second.stopForDay, true);
   assert.equal(context.MTK.GUARD_DEFAULTS.maxTabs, 2);
   assert.equal(context.MTK.GUARD_DEFAULTS.dailyLeadCap, 300);
-  assert.ok(context.MTK.randomGap(() => 0) >= 4000);
+  assert.equal(context.MTK.randomGap(4000, 9000, () => 0) >= 4000, true);
+  assert.equal(context.MTK.randomGap(5000, 10000, () => 0.999) <= 10000, true);
 });
 
 test('IndexedDB store writes leads, monotonic checkpoints, and expiring leases', async () => {

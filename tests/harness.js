@@ -21,11 +21,12 @@ function eventSlot() {
 }
 
 function createChrome() {
-  const state = { local: {}, session: {}, tabs: new Map(), alarms: new Map(), downloads: [], grantedOrigins: [], offscreen: false };
+  const state = { local: {}, session: {}, tabs: new Map(), alarms: new Map(), downloads: [], grantedOrigins: [], offscreen: false, notifications: new Map(), badge: { text: '', color: '' } };
   let nextTabId = 1;
   const chrome = {
     runtime: {
       lastError: null,
+      getPlatformInfo: async () => ({ os: 'test' }),
       onMessage: eventSlot(),
       onInstalled: eventSlot(),
       onStartup: eventSlot(),
@@ -40,6 +41,16 @@ function createChrome() {
           if (!expectsAsync && !settled) { settled = true; clearTimeout(timer); resolve(undefined); }
         } catch (error) { clearTimeout(timer); reject(error); }
       })
+    },
+    action: {
+      async setBadgeText({ text }) { state.badge.text = text; },
+      async setBadgeBackgroundColor({ color }) { state.badge.color = color; }
+    },
+    notifications: {
+      onButtonClicked: eventSlot(),
+      onClicked: eventSlot(),
+      async create(id, options) { state.notifications.set(id, structuredClone(options)); return id; },
+      async clear(id) { return state.notifications.delete(id); }
     },
     storage: {
       local: {

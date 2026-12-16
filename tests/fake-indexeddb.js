@@ -25,10 +25,40 @@ function makeObjectStore(backing) {
     index(name) {
       const keyPath = backing.indexes.get(name);
       if (!keyPath) throw new Error(`Missing index: ${name}`);
-      return { get(value) { return requestFor(() => structuredClone([...backing.data.values()].find((entry) => entry[keyPath] === value))); } };
+      return {
+        get(value) { return requestFor(() => structuredClone([...backing.data.values()].find((entry) => entry[keyPath] === value))); },
+        count() { return requestFor(() => [...backing.data.values()].filter((entry) => entry[keyPath] != null).length); }
+      };
     },
     get(key) { return requestFor(() => structuredClone(backing.data.get(key))); },
     getAll() { return requestFor(() => [...backing.data.values()].map((value) => structuredClone(value))); },
+    count() { return requestFor(() => backing.data.size); },
+    openCursor(_range, direction = 'next') {
+      const entries = [...backing.data.entries()];
+      const request = { result: null, error: null, onsuccess: null, onerror: null };
+      let position = direction === 'prev' ? entries.length : 0;
+      const step = () => {
+        queueMicrotask(() => {
+          if ((direction === 'prev' && position <= 0) || (direction !== 'prev' && position >= entries.length)) {
+            request.result = null;
+            request.onsuccess?.({ target: request });
+            return;
+          }
+          if (direction === 'prev') position -= 1;
+          const [key, value] = entries[position];
+          if (direction !== 'prev') position += 1;
+          request.result = {
+            key,
+            value: structuredClone(value),
+            delete() { backing.data.delete(key); },
+            continue() { step(); }
+          };
+          request.onsuccess?.({ target: request });
+        });
+      };
+      step();
+      return request;
+    },
     put(value) { return requestFor(() => { const copy = structuredClone(value); const key = keyFor(copy); backing.data.set(key, copy); return key; }); },
     add(value) { return requestFor(() => { const copy = structuredClone(value); const key = keyFor(copy); if (backing.data.has(key)) throw new Error('ConstraintError'); backing.data.set(key, copy); return key; }); },
     delete(key) { return requestFor(() => backing.data.delete(key)); },
