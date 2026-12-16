@@ -31,31 +31,74 @@
       return false;
     }, { timeoutMs: 8000, intervalMs: 200 });
   }
-  // Human-like reading: a few instant scroll steps over 0.4-1.1s each, then back to the
-  // top, before the page is parsed. Smooth scrolling does not animate in background tabs,
-  // so behavior is 'instant' by design. The min/span constants are overridable for tests.
-  async function humanizePage() {
-    const stepMinMs = Number(globalThis.MTK_HUMANIZE_STEP_MIN_MS ?? 400);
-    const stepSpanMs = Number(globalThis.MTK_HUMANIZE_STEP_SPAN_MS ?? 700);
-    const steps = 2 + Math.floor(Math.random() * 3);
-    for (let index = 0; index < steps; index += 1) {
-      window.scrollBy(0, Math.round(window.innerHeight * (0.5 + Math.random() * 0.4)));
-      await new Promise((resolve) => setTimeout(resolve, stepMinMs + Math.floor(Math.random() * (stepSpanMs + 1))));
+  // The Maps search surface keeps all results inside a scrollable div[role="feed"] —
+  // scrolling the window does nothing. These helpers work that container the way
+  // Eclair's verified content_maps.js does: extract what is rendered first, then
+  // nudge the feed one screenful further so Maps loads the next result group.
+  function feedNode(doc = document) {
+    return doc.querySelector?.('div[role="feed"]') || null;
+  }
+  // Google renders this marker at the bottom of the feed once everything has loaded.
+  function feedReachedEnd(feed) {
+    const text = String(feed?.textContent || '').toLowerCase();
+    return text.includes('reached the end of the list') || text.includes("you've reached the end");
+  }
+  // Semantic loading state only: Google leaves skeleton-shaped nodes mounted after
+  // loading, so class-based detection would block every scroll.
+  function feedLoading(feed) {
+    const indicators = [...(feed?.querySelectorAll?.('[role="progressbar"], [aria-busy="true"], [aria-label*="loading" i], [data-loading="true"]') || [])];
+    return indicators.some((indicator) => {
+      if (!indicator.getClientRects) return false;
+      const rects = indicator.getClientRects();
+      return rects && rects.length > 0;
+    });
+  }
+  function scrollFeedStep(feed) {
+    if (!feed) return;
+    const cards = feed.querySelectorAll?.('div[role="article"]') || [];
+    const lastCard = cards[cards.length - 1];
+    if (lastCard && typeof lastCard.scrollIntoView === 'function') {
+      try { lastCard.scrollIntoView({ block: 'end', inline: 'nearest' }); } catch (_) { /* not fatal */ }
     }
-    window.scrollTo(0, 0);
-    return true;
+    try { feed.scrollTop = feed.scrollHeight; } catch (_) { /* read-only in tests */ }
+    if (typeof feed.scrollTo === 'function') {
+      try { feed.scrollTo(0, feed.scrollHeight); } catch (_) { /* not fatal */ }
+    }
+    try { if (typeof Event === 'function' && feed.dispatchEvent) feed.dispatchEvent(new Event('scroll', { bubbles: true })); } catch (_) { /* not fatal */ }
   }
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === 'PING_CONTENT') { sendResponse({ ok: true }); return false; }
     if (message?.type === 'CHALLENGE_STATUS') { sendResponse(challengeSignal()); return false; }
-    if (message?.type === 'HUMANIZE') {
-      void humanizePage().then(() => sendResponse({ ok: true })).catch(() => sendResponse({ ok: false }));
-      return true;
+    // One extraction step, driven by the service worker so the loop's timing never
+    // depends on the tab being focused (Chrome throttles in-page timers in background
+    // tabs). Extracts the CURRENTLY rendered cards only — Maps virtualises off-screen
+    // cards away on scroll, so what is not read now is gone on the next step.
+    if (message?.type === 'FEED_STEP') {
+      if (detectBlock()) { sendResponse({ blocked: true }); return false; }
+      const feed = feedNode();
+      if (!feed) {
+        sendResponse({ blocked: false, feedReady: false, records: [], cardCount: 0, feedHeight: 0, reachedEnd: false, loading: false });
+        return false;
+      }
+      sendResponse({
+        ...MTK.parseCardPage(document, message.query || {}),
+        blocked: false,
+        feedReady: true,
+        feedHeight: Number(feed.scrollHeight) || 0,
+        reachedEnd: feedReachedEnd(feed),
+        loading: feedLoading(feed)
+      });
+      return false;
     }
-    if (message?.type === 'SCAN_PAGE') {
-      const blocked = detectBlock();
-      if (blocked) { sendResponse({ blocked: true }); return false; }
-      sendResponse({ ...MTK.parseCardPage(document, message.query || {}), blocked: false });
+    // Nudges the feed one screenful further and reports what Maps did with it. Sent
+    // only after the step's records are saved, so card indexes from FEED_STEP stay
+    // valid for panel reads in between.
+    if (message?.type === 'FEED_SCROLL') {
+      if (detectBlock()) { sendResponse({ blocked: true }); return false; }
+      const feed = feedNode();
+      if (!feed) { sendResponse({ blocked: false, ok: false, feedReady: false, feedHeight: 0, reachedEnd: false, loading: false }); return false; }
+      scrollFeedStep(feed);
+      sendResponse({ blocked: false, ok: true, feedReady: true, feedHeight: Number(feed.scrollHeight) || 0, reachedEnd: feedReachedEnd(feed), loading: feedLoading(feed) });
       return false;
     }
     if (message?.type === 'READ_PANEL') {
@@ -75,16 +118,6 @@
         .catch((error) => sendResponse({ ok: false, error: error.message || 'panel_not_verified' }));
       return true;
     }
-    if (message?.type === 'NEXT_PAGE') {
-      const next = document.querySelector('a[aria-label*="Next"], button[aria-label*="Next"]');
-      if (!next) { sendResponse({ ok: false, error: 'next_button_missing' }); return false; }
-      const before = document.body?.innerText || '';
-      next.click();
-      void MTK.waitFor(() => (document.body?.innerText || '') !== before, { timeoutMs: 8000, intervalMs: 200 })
-        .then(() => sendResponse({ ok: true }))
-        .catch(() => sendResponse({ ok: false, error: 'pagination_change_not_verified' }));
-      return true;
-    }
     return false;
   });
   chrome.runtime.sendMessage({ type: 'PAGE_READY' }, () => void chrome.runtime.lastError);
@@ -95,5 +128,5 @@
     try { chrome.runtime.sendMessage({ type: 'PING_CONTENT' }, () => void chrome.runtime.lastError); } catch (_) { /* extension context may be gone */ }
   }, Math.max(100, Number(globalThis.MTK_KEEPALIVE_MS ?? 20_000)));
   if (typeof keepAliveTimer.unref === 'function') keepAliveTimer.unref();
-  globalThis.MTKContent = Object.freeze({ detectBlock, visibleCaptcha, humanizePage });
+  globalThis.MTKContent = Object.freeze({ detectBlock, visibleCaptcha, feedNode, feedReachedEnd, feedLoading, scrollFeedStep });
 })();

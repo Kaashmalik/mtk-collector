@@ -4,11 +4,11 @@
 
 MTK Collector runs in the user's Chrome profile, stores records locally in IndexedDB, and never talks to any paid API. It is built for careful, human-supervised use: no API keys, no proxies, no stealth, and no automated challenge solving — a detected block always pauses for a human.
 
-> **Project status:** v1.0.0. Phases A–E of the v2 plan ([MTK_COLLECTOR_V2_PLAN.md](MTK_COLLECTOR_V2_PLAN.md)) are implemented: collection unblocked and fixture-tested, Eclair-grade challenge UX and pacing, a full review dashboard, CRM sync through capture tokens, and zip distribution from the CRM. Live Chrome pilot validation remains pending manual runs (see *Roadmap*).
+> **Project status:** v1.1.0. Phases A–E of the v2 plan ([MTK_COLLECTOR_V2_PLAN.md](MTK_COLLECTOR_V2_PLAN.md)) are implemented, plus the Eclair-verified **Maps feed loop** (v1.1.0): collection drives the real `google.com/maps/search` feed from the service worker — extract before scrolling, scroll the feed container, never the window. Live Chrome pilot validation remains pending manual runs (see *Roadmap*).
 
 ## ✨ What it does
 
-- 🧾 Reads public Google Maps result cards and business panels with a selector engine that survives markup drift (fallback selectors, drift tracking, fixture-tested).
+- 🧾 Opens the real Google Maps search feed (`google.com/maps/search/<query>`) and reads business cards with a selector engine that survives markup drift (ARIA-first fallbacks, drift tracking, fixture-tested — including Eclair's verified feed markers `.hfpxzc`, `.qBF1Pd`, `.MW4etd`, `.UY7F9`, `.W4Efsd`, `.UsdlK`). Ad (`/aclk`) website redirects are dropped, never stored.
 - 🏪 Optionally enriches records from a business's own HTTPS website: off by default, optional host permission, `robots.txt` respected, at most three pages per site. The never-visit blocklist (socials, platforms, directories, search/mail families, `wa.me`, DRAP) is one shared, fail-safe config ([lib/compliance.js](lib/compliance.js)).
 - 🧠 Scores leads against the MTK Codex industry rules (mirrored in [config/scoring.json](config/scoring.json), re-checked by the CRM) and builds a recommended pitch.
 - 📊 Dashboard: health tiles, filters, sortable table, per-lead provenance drawer, activity log, and copyable diagnostics ([dashboard.html](dashboard.html)).
@@ -52,18 +52,40 @@ Side panel                      Dashboard
   └─ quiet hours, enrichment, DNC └─ activity log, diagnostics
            │                              │
            ▼                              ▼
-Background service worker ── scheduler, leases, pacing, cooldowns, sync outbox
-  ├─ Content script ── cards, panels, pagination, challenge classification
+Background service worker ── feed loop, leases, pacing, cooldowns, sync outbox
+  ├─ FEED_STEP / FEED_SCROLL ─ extract the rendered feed window, then nudge it one
+  │                             screenful (worker-side timing; tabs never run timers)
   ├─ IndexedDB ──────── leads, jobs, checkpoints, events, seen, outbox (v4)
   └─ Offscreen parser ─ business-site HTML, safe downloads
 ```
 
+### The feed loop (how collection actually runs)
+
+Each iteration, entirely in the service worker (Chrome throttles in-page timers in
+background tabs, so the tab only ever acts when told):
+
+1. **FEED_STEP** — the content script reads the currently rendered cards **before**
+   anything scrolls, because Maps virtualises off-screen cards away. The step reports
+   new records plus feed metrics (height, loading, end-of-list marker).
+2. Save the new leads (dedupe, phone parsing, provenance), then open place panels
+   for cards worth enriching — indexes are only valid before the next scroll.
+3. **FEED_SCROLL** — the `div[role="feed"]` container is nudged one screenful
+   (window scrolling does nothing on the Maps SPA).
+4. Termination: the target is reached, Google renders its *"You've reached the end of
+   the list"* marker, three consecutive steps settle with no new cards and no height
+   change, a 300-step hard cap hits, or a challenge page pauses everything for a human.
+   A feed that never renders pauses the job as `feed_not_ready` after ~20 s rather than
+   spinning.
+
+Step gaps stay humanized (4–9 s), the 60–120 s panel-streak breather still applies, and
+STOP is honored between every step.
+
 ### Repository map
 
 ```text
-manifest.json        Chrome MV3 config (v1.0.0; CRM origin is an optional host permission)
-background.js        Scheduler, tab coordination, message handlers, CRM outbox drain
-content.js           Result/panel reading, block detection, challenge watch
+manifest.json        Chrome MV3 config (v1.1.0; CRM origin is an optional host permission)
+background.js        Feed loop, leases, pacing, cooldowns, message handlers, CRM outbox drain
+content.js           FEED_STEP/FEED_SCROLL, card/panel reading, block detection, challenge watch
 dashboard.*          Review dashboard (tiles, table, drawer, diagnostics)
 sidepanel.*          Jobs, presets, CRM connection, settings
 lib/compliance.js    The shared never-visit blocklist (fail-safe)
@@ -90,7 +112,7 @@ No npm packages are required. Run from the repository root:
 node --test
 ```
 
-Current checked result: **67 passed, 0 failed** (parser fixtures, challenge flow, pacing, store/outbox, sync batching and backoff, export gates, compliance list, campaign config, manifest/handshake parity). Passing tests do not establish live Google parser accuracy or live collection results.
+Current checked result: **72 passed, 0 failed** (parser fixtures — including the Eclair-structure Maps feed — feed-loop termination, challenge flow, pacing, store/outbox, sync batching and backoff, export gates, compliance list, campaign config, manifest/handshake parity). Passing tests do not establish live Google parser accuracy or live collection results.
 
 ## 📌 Roadmap and known gaps
 

@@ -114,14 +114,13 @@ test('flipping stop mid-page ends the panel loop between reads', async () => {
   MTK.panelWorthOpening = () => true;
   loadBackgroundWithRealGuard(fake, MTK);
   MTK.randomGap = () => 1; // panel reads run at test speed
-  const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/search?q=pharmacy+in+Lahore&udm=local' });
+  const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/maps/search/pharmacy+in+Lahore' });
   await fake.chrome.storage.local.set({ running: true, workers: [{ tabId: tab.id, job_key: 'k1', owner: 'w', nextActionAt: 0 }] });
   const panelCalls = [];
   fake.chrome.tabs.sendMessage = async (tabId, message) => {
-    if (message.type === 'HUMANIZE') return { ok: true };
-    if (message.type === 'SCAN_PAGE') {
+    if (message.type === 'FEED_STEP') {
       return {
-        blocked: false, drift: false, noResults: false, hasNext: false, cardCount: 3, selectorHits: {},
+        blocked: false, drift: false, noResults: false, feedReady: true, reachedEnd: false, cardCount: 3, selectorHits: {},
         records: [
           { card_index: 0, place_id: 'ChIJ1', name: 'Al Noor Pharmacy', phone: '0300 1234567' },
           { card_index: 1, place_id: 'ChIJ2', name: 'Glow Salon', phone: '0301 2345678' },
@@ -129,6 +128,7 @@ test('flipping stop mid-page ends the panel loop between reads', async () => {
         ]
       };
     }
+    if (message.type === 'FEED_SCROLL') return { ok: true, feedReady: true, feedHeight: 100, reachedEnd: false };
     if (message.type === 'READ_PANEL') {
       panelCalls.push(message.cardIndex);
       await fake.chrome.storage.local.set({ running: false }); // the human hits Stop mid-loop
@@ -146,11 +146,14 @@ test('a long panel streak inserts a 60-120s breather before the next page', asyn
   const fake = createChrome();
   const { data, calls, MTK } = stubWithRealGuard([{ job_key: 'k1', keyword: 'pharmacy', city: 'Lahore', cc: 'PK', status: 'running', target: 10, collected: 0, page: 2, lease_owner: 'w', panel_streak: 40, panel_streak_limit: 25 }]);
   loadBackgroundWithRealGuard(fake, MTK);
-  const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/search?q=pharmacy+in+Lahore&udm=local' });
+  const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/maps/search/pharmacy+in+Lahore' });
   await fake.chrome.storage.local.set({ running: true, workers: [{ tabId: tab.id, job_key: 'k1', owner: 'w', nextActionAt: 0 }] });
   fake.chrome.tabs.sendMessage = async (tabId, message) => {
-    if (message.type === 'HUMANIZE') return { ok: true };
-    return { blocked: false, drift: false, noResults: false, hasNext: true, cardCount: 1, selectorHits: {}, records: [{ card_index: 0, place_id: 'ChIJ1', name: 'Al Noor Pharmacy', phone: '0300 1234567' }] };
+    if (message.type === 'FEED_STEP') {
+      return { blocked: false, drift: false, noResults: false, feedReady: true, reachedEnd: false, cardCount: 1, selectorHits: {}, records: [{ card_index: 0, place_id: 'ChIJ1', name: 'Al Noor Pharmacy', phone: '0300 1234567' }] };
+    }
+    if (message.type === 'FEED_SCROLL') return { ok: true, feedReady: true, feedHeight: 100, reachedEnd: false };
+    return undefined;
   };
   const listener = fake.chrome.runtime.onMessage.listeners()[0];
   await new Promise((resolve, reject) => { listener({ type: 'PAGE_READY' }, { tab: { id: tab.id } }, resolve); setTimeout(() => reject(new Error('no response')), 3000); });
@@ -158,7 +161,7 @@ test('a long panel streak inserts a 60-120s breather before the next page', asyn
   assert.ok(cooldownEvent, 'breather is recorded in the event log');
   assert.ok(cooldownEvent.details.ms >= 60000 && cooldownEvent.details.ms <= 120000, `breather is 60-120s, got ${cooldownEvent.details.ms}`);
   const workers = (await fake.chrome.storage.local.get(['workers'])).workers;
-  assert.ok(workers[0].nextActionAt - Date.now() > 60000, `next page waits at least 60s, got ${workers[0].nextActionAt - Date.now()}ms`);
+  assert.ok(workers[0].nextActionAt - Date.now() > 60000, `the next feed scan waits at least 60s, got ${workers[0].nextActionAt - Date.now()}ms`);
   assert.equal(data.jobs[0].status, 'running');
   assert.equal(data.jobs[0].panel_streak, 0, 'streak resets after the breather');
   assert.ok(data.jobs[0].panel_streak_limit >= 25 && data.jobs[0].panel_streak_limit <= 40, 'the limit re-rolls after a breather');

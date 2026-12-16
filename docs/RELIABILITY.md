@@ -14,20 +14,31 @@ not use Drive, OpenAI, QC, or legacy review-oriented Sheet behavior.
 - Record failures and parser drift; never mark a blocked or unparseable job done.
 - A block stops work, applies a 15/30/60/120-minute cooldown, and requires a
   human to resolve the page. Two blocks in one day stop collection for that day.
-- Keep defaults at two tabs, humanized scrolling, 4–9-second panel gaps and
-  5–10-second page gaps, a 60–120-second breather every 25–40 panels, and
-  300 leads/day.
+- Keep defaults at two tabs, humanized scrolling, 4–9-second feed-step and panel gaps,
+  a 60–120-second breather every 25–40 opened panels, and 300 leads/day.
 - Use a separate Chrome profile not signed in to Google. Never bypass blocks;
   never rotate proxies or sessions to dodge detection.
 
 ## Implementation notes
 
-### Scheduling and liveness (v2, Phases A–B)
+### Scheduling and liveness (v2, Phases A–F)
 
-The service worker owns the local IndexedDB queue and lead writes. Leads are
-saved before page checkpoints advance; job leases expire after two minutes and
-receive heartbeats while tabs are active. A single block pauses the queue,
-leaves that page open for the human, and applies the escalating cooldown;
+The service worker owns the local IndexedDB queue and lead writes, and now owns the
+**entire feed loop**: the Maps search surface (`google.com/maps/search/…`) renders
+results inside a scrollable `div[role="feed"]`, so each iteration is two messages —
+FEED_STEP extracts the currently rendered cards (Maps virtualises off-screen cards
+away, so extraction must precede scrolling), then FEED_SCROLL nudges the feed
+container one screenful (window scrolling is a no-op on the Maps SPA). All timing
+lives in the worker because Chrome throttles in-page timers in background tabs —
+the tab only ever acts when told, which is what keeps a background-tab run
+streaming (Eclair's MAPS_STEP discipline). Leases expire after two minutes and are
+renewed every loop iteration, with heartbeats while tabs are active.
+
+Termination is bounded on every side: the job target, Google's explicit
+"end of the list" marker, three consecutive settled steps (no new cards and no
+height change), a 300-step hard cap, and a ~20-second bounded wait for a feed that
+never renders (`feed_not_ready` pause, never a spin). A single block pauses the
+queue, leaves that page open for the human, and applies the escalating cooldown;
 explicit human confirmation is required before resuming. A second block that
 day stops work for the day.
 
@@ -43,7 +54,12 @@ is abortable, so STOP takes effect within one breath, not after the next
 
 Parser tests run against saved-page fixtures (`tests/fixtures/`) with a
 selector-engine v2 that records fallback usage as parser-drift telemetry.
-Panel reads are name-verified and capped. Website enrichment is off until the
+Maps feed cards additionally parse through Eclair's verified heuristics
+(`.W4Efsd` category+address blocks with a phone-shaped-text guard, `.UsdlK`
+phones, `.MW4etd`/`.UY7F9` rating and review text, google `/aclk` ad links
+dropped) layered under the generic selectors so both surfaces keep working.
+Panel reads are name-verified and capped, and happen between extraction and
+the next scroll — the only window in which the extracted card indexes exist. Website enrichment is off until the
 user grants optional HTTPS host access and enables it in the side panel. The
 offscreen parser loads the shared never-visit blocklist
 (`lib/compliance.js`, unified with mtk-capture's `businessUrl()` guard) and

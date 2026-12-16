@@ -83,31 +83,62 @@ test('content ignores hidden captcha widgets and reports challenge status on dem
   assert.deepEqual(JSON.parse(JSON.stringify(sorryStatus)), { blocked: true, kind: 'captcha' });
 });
 
-test('content humanize scroll behaves like a person skimming and stays quick', async () => {
+test('content feed handlers extract before scrolling and report honest feed metrics', async () => {
   const fake = createChrome();
   const scrolls = [];
-  const doc = { body: { innerText: 'Results' }, querySelectorAll: () => [], querySelector: () => null };
-  const windowStub = {
-    innerHeight: 800,
-    scrollBy(_dx, dy) { scrolls.push(dy); },
-    scrollTo() { scrolls.push('top'); }
+  const card = {
+    innerText: 'Al Noor Pharmacy',
+    getAttribute: () => null,
+    querySelector(selector) {
+      return selector === 'a[aria-label][href*="/maps/place/"]'
+        ? { textContent: '', innerText: '', getAttribute: (name) => (name === 'aria-label' ? 'Al Noor Pharmacy' : null) }
+        : null;
+    }
+  };
+  const feed = {
+    scrollHeight: 8000,
+    textContent: 'Results feed',
+    querySelectorAll(selector) { return selector === 'div[role="article"]' ? [card] : []; },
+    querySelector: () => null,
+    scrollTo(_x, y) { scrolls.push(y); },
+    dispatchEvent() { scrolls.push('event'); }
+  };
+  const doc = {
+    body: { innerText: 'Results' },
+    querySelector(selector) { return selector === 'div[role="feed"]' ? feed : null; },
+    querySelectorAll: () => []
   };
   loadSources(['shared.js', 'lib/normalize.js', 'lib/selectors.js', 'lib/parse-card.js', 'lib/guard.js', 'content.js'], {
     fake,
-    globals: {
-      document: doc, location: { href: 'https://www.google.com/search?q=x&udm=local' }, window: windowStub,
-      MTK_HUMANIZE_STEP_MIN_MS: 1, MTK_HUMANIZE_STEP_SPAN_MS: 1
-    }
+    globals: { document: doc, location: { href: 'https://www.google.com/maps/search/pharmacy+in+Lahore' } }
   });
   const listener = fake.chrome.runtime.onMessage.listeners()[0];
-  const result = await new Promise((resolve, reject) => {
-    listener({ type: 'HUMANIZE' }, {}, resolve);
-    setTimeout(() => reject(new Error('humanize did not respond')), 2000);
+  const step = await new Promise((resolve, reject) => {
+    listener({ type: 'FEED_STEP', query: {} }, {}, resolve);
+    setTimeout(() => reject(new Error('FEED_STEP did not respond')), 2000);
   });
-  assert.equal(result.ok, true);
-  assert.equal(scrolls.length >= 3, true, '2-4 scroll steps plus return to top');
-  assert.equal(scrolls.at(-1), 'top');
-  assert.ok(scrolls.slice(0, -1).every((dy) => dy >= 400 && dy <= 720), 'each step is 50-90% of the viewport');
+  assert.equal(step.feedReady, true);
+  assert.equal(step.blocked, false);
+  assert.equal(step.feedHeight, 8000);
+  assert.equal(step.reachedEnd, false, 'the marker text is absent from this feed');
+  assert.equal(step.records.length, 1);
+  assert.equal(step.records[0].name, 'Al Noor Pharmacy');
+  assert.equal(scrolls.length, 0, 'extraction never scrolls — cards are read before Maps can virtualise them away');
+  const scroll = await new Promise((resolve, reject) => {
+    listener({ type: 'FEED_SCROLL' }, {}, resolve);
+    setTimeout(() => reject(new Error('FEED_SCROLL did not respond')), 2000);
+  });
+  assert.equal(scroll.ok, true);
+  assert.equal(scroll.feedHeight, 8000);
+  assert.ok(scrolls.length >= 1, 'the feed container itself is scrolled, not the window');
+  assert.ok(scrolls.includes(8000), 'the feed is pushed to its bottom edge');
+  // A page with no feed reports not-ready instead of pretending to parse.
+  doc.querySelector = () => null;
+  const noFeed = await new Promise((resolve, reject) => {
+    listener({ type: 'FEED_STEP', query: {} }, {}, resolve);
+    setTimeout(() => reject(new Error('no-feed step did not respond')), 2000);
+  });
+  assert.equal(noFeed.feedReady, false);
 });
 
 test('a block triggers notification, badge, and a persisted challenge log', async () => {
@@ -166,10 +197,9 @@ test('resume reads the solved page in place instead of recreating it', async () 
   await fake.chrome.storage.local.set({ running: false, guard: { day: new Date().toISOString().slice(0, 10), requiresHuman: true, stopForDay: false, cooldownUntil: 0, challenge: { tabId: tab.id, kind: 'captcha' } } });
   const scanCalls = [];
   fake.chrome.tabs.sendMessage = async (tabId, message) => {
-    if (message.type === 'HUMANIZE') return { ok: true };
-    if (message.type === 'SCAN_PAGE') {
+    if (message.type === 'FEED_STEP') {
       scanCalls.push({ tabId, type: message.type });
-      return { blocked: false, drift: false, noResults: false, hasNext: false, cardCount: 1, selectorHits: {}, records: [{ card_index: 0, place_id: 'ChIJx', name: 'Al Noor Pharmacy', phone: '0300 1234567' }] };
+      return { blocked: false, drift: false, noResults: false, feedReady: true, reachedEnd: true, cardCount: 1, selectorHits: {}, records: [{ card_index: 0, place_id: 'ChIJx', name: 'Al Noor Pharmacy', phone: '0300 1234567' }] };
     }
     return undefined;
   };
@@ -177,9 +207,9 @@ test('resume reads the solved page in place instead of recreating it', async () 
   const response = await fake.chrome.runtime.sendMessage({ type: 'RESUME_AFTER_HUMAN' });
   assert.equal(response.ok, true);
   assert.equal(createdTabs.length, 0, 'no new tab was created');
-  assert.ok(scanCalls.some((entry) => entry.type === 'SCAN_PAGE' && entry.tabId === tab.id), 'the solved page is scanned in place');
+  assert.ok(scanCalls.some((entry) => entry.type === 'FEED_STEP' && entry.tabId === tab.id), 'the solved page is scanned in place');
   assert.equal(data.jobs[0].status, 'done', 'the job finishes from the reused tab');
-  assert.equal(data.jobs[0].page, 2);
+  assert.ok(data.jobs[0].page >= 1, 'the feed step count is persisted as progress');
   assert.equal(fake.state.badge.text, '');
   const log = (await fake.chrome.storage.local.get(['challengeLog'])).challengeLog;
   assert.equal(log.at(-1).event, 'resumed');

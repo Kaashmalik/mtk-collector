@@ -201,9 +201,9 @@ test('a blocked business website is a soft block: it never touches the Google gu
   await fake.chrome.storage.local.set({ running: true, settings: { websiteEnrichment: true }, workers: [{ tabId: 1, job_key: 'k1', owner: 'w', nextActionAt: 0 }] });
   const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/search?q=pharmacy+in+Lahore&udm=local' });
   fake.chrome.tabs.sendMessage = async (tabId, message) => {
-    if (message.type === 'SCAN_PAGE') {
+    if (message.type === 'FEED_STEP') {
       return {
-        blocked: false, drift: false, noResults: false, hasNext: false, cardCount: 2, selectorHits: { results: 0, cards: 0 },
+        blocked: false, drift: false, noResults: false, feedReady: true, reachedEnd: true, cardCount: 2, selectorHits: { results: 0, cards: 0 },
         records: [
           { card_index: 0, place_id: 'ChIJ1', name: 'Al Noor Pharmacy', phone: '0300 1234567', website: 'https://blocked.example/' },
           { card_index: 1, place_id: 'ChIJ2', name: 'Glow Salon', phone: '0301 2345678', website: 'https://blocked2.example/' }
@@ -238,7 +238,7 @@ test('three soft website blocks disable website enrichment for the day', async (
   await fake.chrome.storage.local.set({ running: true, settings: { websiteEnrichment: true }, websiteGuard: { day: dayKey, blocks: 3 }, workers: [{ tabId: 1, job_key: 'k1', owner: 'w', nextActionAt: 0 }] });
   const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/search?q=pharmacy+in+Lahore&udm=local' });
   fake.chrome.tabs.sendMessage = async () => ({
-    blocked: false, drift: false, noResults: false, hasNext: false, cardCount: 1, selectorHits: {},
+    blocked: false, drift: false, noResults: false, feedReady: true, reachedEnd: true, cardCount: 1, selectorHits: {},
     records: [{ card_index: 0, place_id: 'ChIJ1', name: 'Al Noor Pharmacy', phone: '0300 1234567', website: 'https://blocked.example/' }]
   });
   loadSources(['background.js'], { fake, globals: { MTK, ...fetchConfigGlobals } });
@@ -258,9 +258,9 @@ test('a verified panel read promotes freshness so the lead can pass the export g
   await fake.chrome.storage.local.set({ running: true, settings: { websiteEnrichment: false }, workers: [{ tabId: 1, job_key: 'k1', owner: 'w', nextActionAt: 0 }] });
   const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/search?q=pharmacy+in+Lahore&udm=local' });
   fake.chrome.tabs.sendMessage = async (tabId, message) => {
-    if (message.type === 'SCAN_PAGE') {
+    if (message.type === 'FEED_STEP') {
       return {
-        blocked: false, drift: false, noResults: false, hasNext: false, cardCount: 1, selectorHits: {},
+        blocked: false, drift: false, noResults: false, feedReady: true, reachedEnd: true, cardCount: 1, selectorHits: {},
         records: [{ card_index: 0, place_id: 'ChIJpanel', name: 'Al Noor Pharmacy', phone: '', website: '', address: '1 Main Road', rating: 4.6 }]
       };
     }
@@ -309,4 +309,39 @@ test('golden fixture parses every encoded business with 100% field accuracy', ()
   assert.equal(market.name, 'DHA Phase 6 Market');
   assert.equal(market.review_count, 2100);
   assert.equal(market.phone, '');
+});
+
+test('maps feed fixture parses Eclair-structure cards: feed facts, ad drop, name fallback', () => {
+  const html = fs.readFileSync(path.join(root, 'tests/fixtures/maps-feed.html'), 'utf8');
+  const doc = createDocument(html, 'https://www.google.com/maps/search/pharmacy+in+Lahore');
+  const { context } = loadSources(lib);
+  const parsed = context.MTK.parseCardPage(doc, { keyword: 'pharmacy', city: 'Lahore', cc: 'PK', page: 1 });
+  assert.equal(parsed.drift, false);
+  assert.equal(parsed.noResults, false);
+  assert.equal(parsed.records.length, 3, 'all three feed cards carry a name');
+  const [pharmacy, ad, clinic] = parsed.records;
+  // The full card: every field comes from the feed-specific markers.
+  assert.equal(pharmacy.name, 'Al Noor Pharmacy');
+  assert.equal(pharmacy.place_id, 'ChIJfeedalnoor01');
+  assert.deepEqual(JSON.parse(JSON.stringify({ lat: pharmacy.lat, lon: pharmacy.lon })), { lat: 31.5497, lon: 74.3436 });
+  assert.equal(pharmacy.category, 'Pharmacy');
+  assert.equal(pharmacy.address, '12 Main Road, Lahore');
+  assert.equal(pharmacy.rating, 4.8);
+  assert.equal(pharmacy.review_count, 500, 'the "(500)" feed text is read as a count');
+  assert.equal(pharmacy.phone, '0300 1234567');
+  assert.equal(pharmacy.website, 'https://alnoor.example/');
+  assert.equal(pharmacy.sponsored, false);
+  // The ad card: google /aclk redirects are never stored as the business's site.
+  assert.equal(ad.name, 'Quick Meds');
+  assert.equal(ad.sponsored, true);
+  assert.equal(ad.website, '', 'ad redirect dropped');
+  assert.equal(ad.has_website, false);
+  assert.equal(ad.phone, '042 111 222 333');
+  // The minimal card: no overlay aria-label, so the name comes from .qBF1Pd text;
+  // no phone or website is invented for it.
+  assert.equal(clinic.name, 'City Care Clinic');
+  assert.equal(clinic.category, 'Medical clinic');
+  assert.equal(clinic.phone, '');
+  assert.equal(clinic.website, '');
+  assert.equal(clinic.has_website, false);
 });

@@ -8,7 +8,7 @@ if (typeof importScripts === 'function') importScripts(
 
 (() => {
   const ALARM_NAME = 'mtk-collector-tick';
-  const VERSION = '1.0.0'; // keep in sync with manifest.json
+  const VERSION = '1.1.0'; // keep in sync with manifest.json
   const chromeApi = globalThis.chrome;
   const ownerPrefix = `worker-${Date.now().toString(36)}`;
   let ownerSequence = 0;
@@ -278,9 +278,11 @@ if (typeof importScripts === 'function') importScripts(
     return { ok: true, sent, failed };
   }
   function searchUrl(job) {
+    // The real Maps search surface (Eclair's verified URL): all results live in a
+    // div[role="feed"] that the content script scrolls. The old udm=local search page
+    // paginated with a "Next" button that surface no longer offers.
     const query = `${job.keyword} in ${job.city}`;
-    const offset = Math.max(0, Number(job.page || 1) - 1) * 20;
-    return `https://www.google.com/search?q=${encodeURIComponent(query)}&udm=local&hl=en&gl=${encodeURIComponent(job.cc)}&start=${offset}`;
+    return `https://www.google.com/maps/search/${encodeURIComponent(query)}?hl=en&gl=${encodeURIComponent(job.cc || '')}`;
   }
   async function start(jobs = []) {
     const existing = new Set((await MTK.Store.getAll('jobs')).map((job) => job.job_key));
@@ -427,37 +429,21 @@ if (typeof importScripts === 'function') importScripts(
       return { ...record, stages: { ...(record.stages || {}), website: 'failed' } };
     }
   }
-  async function collectPage(tabId, job, response) {
-    if (!response || response.error) {
-      await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: response?.error || 'no_content_response' });
-      await chromeApi.tabs.remove(tabId).catch(() => {});
-      await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
-      await event('content_error', { job_key: job.job_key, error: response?.error || 'no_content_response' });
-      return;
-    }
-    if (response.blocked) {
-      const local = await chromeApi.storage.local.get(['guard']);
-      await blockDetected(tabId, job, local.guard || {}, { kind: response.kind || 'captcha' });
-      return;
-    }
-    if (response.drift) {
-      await MTK.Store.updateJob(job.job_key, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, last_error: 'parser_drift' });
-      await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
-      await event('parser_drift', { job_key: job.job_key, card_count: response.cardCount || 0 });
-      return;
-    }
-    const hits = response.selectorHits || {};
-    const driftSignals = Object.entries(hits).filter(([, index]) => Number(index) > 0);
-    if (driftSignals.length) await event('selector_fallback', { job_key: job.job_key, ...Object.fromEntries(driftSignals) });
-    let collected = Number(job.collected || 0);
-    let pageAdded = 0;
-    const settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
-    const pageIds = (response.records || []).map((record) => record.place_id).filter(Boolean);
-    const previousIds = job.last_page_ids || [];
-    const overlap = pageIds.length ? pageIds.filter((placeId) => previousIds.includes(placeId)).length / Math.max(1, previousIds.length) : 0;
-    const repeatedPage = previousIds.length > 0 && overlap >= 0.7;
+  // --- Feed collection: Eclair's service-worker-driven loop ---------------------
+  // All timing lives in the worker because Chrome throttles in-page timers in
+  // background tabs: the tab only acts when told (extract a step, open a panel,
+  // scroll once), so the feed keeps streaming even on an unfocused tab.
+  const FEED_STEP_LIMIT = 300; // hard stop even if Maps never settles
+  const FEED_READY_TRIES = 8; // ~20s for the feed to appear before pausing the job
+  const PANELS_PER_STEP = 8;  // panel reads between extraction and the next scroll
+
+  // Shapes and saves the records from one feed step exactly like the old per-page
+  // path: country context, confidence, phone parsing, dedupe, provenance.
+  async function saveStepRecords(job, rawRecords, settings, collectedStart) {
     const savedRecords = [];
-    for (const raw of response.records || []) {
+    let added = 0;
+    let collected = collectedStart;
+    for (const raw of rawRecords) {
       if (raw.sponsored && !settings.includeSponsored) continue;
       const cardIndex = raw.card_index;
       const record = { ...raw, country_code: job.cc, city: job.city, region: job.region || '', collected_from_country: settings.collectedFromCountry || '', last_seen: new Date().toISOString(), freshness: 'unverified' };
@@ -475,14 +461,21 @@ if (typeof importScripts === 'function') importScripts(
       const saved = await MTK.Store.saveLead(record);
       if (record.place_id) await MTK.Store.markSeen(record.place_id);
       savedRecords.push({ record: saved, cardIndex });
-      if (!duplicate) { collected += 1; pageAdded += 1; }
+      if (!duplicate) { collected += 1; added += 1; }
     }
+    return { records: savedRecords, added, collected };
+  }
+
+  // Panel enrichment happens while the extracted cards are still rendered — Maps
+  // virtualises them away once the feed scrolls, so card indexes must be used now.
+  // Returns the number of panels opened, or null when a block paused the job.
+  async function enrichStepPanels(tabId, job, savedRecords) {
     let panelCount = 0;
     for (const entry of savedRecords) {
-      if (panelCount >= 8 || !MTK.panelWorthOpening(entry.record)) continue;
-      // Stop stays instant mid-page: the sleep is abortable and the loop checks the
+      if (panelCount >= PANELS_PER_STEP || !MTK.panelWorthOpening(entry.record)) continue;
+      // Stop stays instant mid-run: the sleep is abortable and the loop checks the
       // running flag between panels (records already saved are kept, of course).
-      if (!(await isRunning())) return;
+      if (!(await isRunning())) return panelCount;
       panelCount += 1;
       await abortableSleep(MTK.randomGap());
       try {
@@ -490,7 +483,7 @@ if (typeof importScripts === 'function') importScripts(
         if (panelResult?.blocked) {
           const local = await chromeApi.storage.local.get(['guard']);
           await blockDetected(tabId, job, local.guard || {}, { kind: panelResult.kind || 'captcha' });
-          return;
+          return null;
         }
         if (!panelResult?.panel) {
           await event('panel_skipped', { job_key: job.job_key, reason: panelResult?.error || 'panel_not_verified' });
@@ -520,57 +513,144 @@ if (typeof importScripts === 'function') importScripts(
         await event('panel_skipped', { job_key: job.job_key, reason: error.message });
       }
     }
-    for (const entry of savedRecords) {
-      const enriched = await enrichWebsite(entry.record, tabId, job);
-      entry.record = enriched;
-      entry.record = await scoreLead(enriched);
-      await MTK.Store.saveLead(entry.record);
-    }
-    const nextPage = Number(job.page || 1) + 1;
-    const emptyPages = pageAdded === 0 ? Number(job.empty_pages || 0) + 1 : 0;
-    await MTK.Store.saveCheckpoint(job.job_key, { page: Number(job.page || 1), index: Number(response.cardCount || 0) });
-    const done = collected >= Number(job.target || 60) || !response.hasNext || repeatedPage || emptyPages >= 3;
-    // Eclair pacing: track opened panels across pages; after every 25-40 of them the next
-    // page gap grows by a 60-120s breather and the threshold re-rolls.
-    const panelStreak = Number(job.panel_streak || 0) + panelCount;
-    const panelLimit = Number(job.panel_streak_limit || 0) || (typeof MTK.newPanelLimit === 'function' ? MTK.newPanelLimit() : 30);
-    const pacing = done || typeof MTK.pacingDecision !== 'function' ? null : MTK.pacingDecision(panelStreak, panelLimit);
-    if (pacing?.cooldown) await event('pacing_cooldown', { job_key: job.job_key, panels: panelStreak, ms: pacing.cooldownMs });
-    await MTK.Store.updateJob(job.job_key, { collected, empty_pages: emptyPages, last_page_ids: pageIds, page: done ? Number(job.page || 1) : nextPage, status: done ? 'done' : 'running', lease_owner: done ? '' : job.lease_owner, lease_expires_at: done ? 0 : Date.now() + 120_000, active_tab_id: done ? null : tabId, last_error: repeatedPage ? 'repeated_page_end' : '', panel_streak: pacing ? pacing.streak : 0, panel_streak_limit: pacing?.cooldown ? (typeof MTK.newPanelLimit === 'function' ? MTK.newPanelLimit() : panelLimit) : panelLimit });
+    return panelCount;
+  }
+
+  // Closes out a finished feed job: bookkeeping, stats, worker cleanup, next job.
+  async function finishFeedJob(tabId, job, collected, startedCollected, steps, reason) {
+    await MTK.Store.updateJob(job.job_key, { collected, page: steps, status: 'done', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
     const stats = await chromeApi.storage.local.get(['stats']);
-    const delta = Math.max(0, collected - Number(job.collected || 0));
+    const delta = Math.max(0, collected - startedCollected);
     const daily = stats.stats?.daily?.date === dailyKey() ? stats.stats.daily : { date: dailyKey(), leads: 0 };
-    await chromeApi.storage.local.set({ stats: { ...(stats.stats || {}), leads: (stats.stats?.leads || 0) + delta, jobs: (stats.stats?.jobs || 0) + (done ? 1 : 0), daily: { ...daily, leads: daily.leads + delta } } });
-    if (done) {
-      await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
-      await chromeApi.tabs.remove(tabId).catch(() => {});
-      await event('job_done', { job_key: job.job_key, collected });
-      await drive();
-    } else {
-      const gap = pacing?.gapMs ?? MTK.randomGap();
-      const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
-      await chromeApi.storage.local.set({ workers: workers.map((worker) => worker.tabId === tabId ? { ...worker, nextActionAt: Date.now() + gap, nextPage: nextPage } : worker) });
-      scheduleDrive(gap);
+    await chromeApi.storage.local.set({ stats: { ...(stats.stats || {}), leads: (stats.stats?.leads || 0) + delta, jobs: (stats.stats?.jobs || 0) + 1, daily: { ...daily, leads: daily.leads + delta } } });
+    await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
+    await chromeApi.tabs.remove(tabId).catch(() => {});
+    await event('job_done', { job_key: job.job_key, collected, reason });
+    await drive();
+  }
+
+  async function collectFeed(tabId, job) {
+    const tabUrl = (await withTabRetry(() => chromeApi.tabs.get(tabId))).url || '';
+    const settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
+    const startedCollected = Number(job.collected || 0);
+    let collected = startedCollected;
+    let steps = 0;
+    let stable = 0;
+    let lastHeight = 0;
+    let notReadyTries = 0;
+    let everCards = false;
+    let panelStreak = Number(job.panel_streak || 0);
+    let panelLimit = Number(job.panel_streak_limit || 0) || (typeof MTK.newPanelLimit === 'function' ? MTK.newPanelLimit() : 30);
+    while (true) {
+      // STOP is honored between every step; already-saved records are kept.
+      if (!(await isRunning())) return;
+      // The loop can outlive a single lease window on long feeds, so renew it.
+      await MTK.Store.updateJob(job.job_key, { heartbeat_at: Date.now(), lease_expires_at: Date.now() + 120_000 });
+      const response = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'FEED_STEP', query: { keyword: job.keyword, city: job.city, cc: job.cc, page: steps + 1, url: tabUrl } }));
+      if (response.blocked) {
+        const local = await chromeApi.storage.local.get(['guard']);
+        await blockDetected(tabId, job, local.guard || {}, { kind: response.kind || 'captcha' });
+        return;
+      }
+      // The feed renders asynchronously — give it a bounded number of tries before
+      // declaring the page unparseable (Eclair's waitForFeed lesson).
+      if (!response.feedReady || (!everCards && !Number(response.cardCount || 0) && !response.noResults)) {
+        notReadyTries += 1;
+        if (notReadyTries >= FEED_READY_TRIES) {
+          await MTK.Store.updateJob(job.job_key, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, last_error: 'feed_not_ready' });
+          await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
+          await event('parser_drift', { job_key: job.job_key, card_count: 0, reason: 'feed_not_ready' });
+          return;
+        }
+        await abortableSleep(Number(globalThis.MTK_FEED_RETRY_MS ?? 2500));
+        continue;
+      }
+      notReadyTries = 0;
+      if (Number(response.cardCount || 0) > 0) everCards = true;
+      if (response.drift && everCards) {
+        await MTK.Store.updateJob(job.job_key, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, last_error: 'parser_drift' });
+        await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
+        await event('parser_drift', { job_key: job.job_key, card_count: response.cardCount || 0 });
+        return;
+      }
+      const hits = response.selectorHits || {};
+      const driftSignals = Object.entries(hits).filter(([, index]) => Number(index) > 0);
+      if (driftSignals.length) await event('selector_fallback', { job_key: job.job_key, ...Object.fromEntries(driftSignals) });
+      const saved = await saveStepRecords(job, response.records || [], settings, collected);
+      collected = saved.collected;
+      // Panel reads use the just-extracted card indexes — they are only valid before
+      // the next scroll, which is why the scroll happens at the end of the iteration.
+      const panels = await enrichStepPanels(tabId, job, saved.records);
+      if (panels === null) return; // a block paused the job during enrichment
+      panelStreak += panels;
+      for (const entry of saved.records) {
+        const enriched = await enrichWebsite(entry.record, tabId, job);
+        entry.record = enriched;
+        entry.record = await scoreLead(enriched);
+        await MTK.Store.saveLead(entry.record);
+      }
+      steps += 1;
+      await MTK.Store.saveCheckpoint(job.job_key, { page: steps, index: Number(response.cardCount || 0) });
+      const target = Number(job.target || 60);
+      if (response.noResults || collected >= target || response.reachedEnd) {
+        await finishFeedJob(tabId, job, collected, startedCollected, steps, collected >= target ? 'target_reached' : (response.noResults ? 'no_results' : 'end_of_list'));
+        return;
+      }
+      if (!(await isRunning())) return;
+      // Eclair pacing: track opened panels across steps; after every 25-40 of them
+      // the next gap grows by a 60-120s breather and the threshold re-rolls. The
+      // breather is served by the scheduler, not a sleep, so the worker idles cleanly.
+      const pacing = typeof MTK.pacingDecision === 'function' ? MTK.pacingDecision(panelStreak, panelLimit) : null;
+      if (pacing?.cooldown) await event('pacing_cooldown', { job_key: job.job_key, panels: panelStreak, ms: pacing.cooldownMs });
+      const scroll = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'FEED_SCROLL' }));
+      if (scroll.blocked) {
+        const local = await chromeApi.storage.local.get(['guard']);
+        await blockDetected(tabId, job, local.guard || {}, { kind: scroll.kind || 'captcha' });
+        return;
+      }
+      if (!scroll.feedReady) throw new Error('feed_missing');
+      if (scroll.reachedEnd) {
+        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'end_of_list');
+        return;
+      }
+      // Three settled scrolls with no new cards and no height change mean Maps is
+      // finished, even when it omits the explicit end-of-list marker.
+      const height = Number(scroll.feedHeight || 0);
+      const settled = saved.added === 0 && height > 0 && height === lastHeight;
+      if (height > 0 && !settled) lastHeight = height;
+      stable = settled ? stable + 1 : 0;
+      if (stable >= 3) {
+        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'feed_settled');
+        return;
+      }
+      if (steps >= FEED_STEP_LIMIT) {
+        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'step_limit');
+        return;
+      }
+      // Persist progress so a worker restart resumes from honest state.
+      await MTK.Store.updateJob(job.job_key, { collected, page: steps, status: 'running', panel_streak: pacing ? pacing.streak : panelStreak, panel_streak_limit: pacing?.cooldown && typeof MTK.newPanelLimit === 'function' ? MTK.newPanelLimit() : panelLimit });
+      if (pacing?.cooldown) {
+        const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+        await chromeApi.storage.local.set({ workers: workers.map((worker) => worker.tabId === tabId ? { ...worker, nextActionAt: Date.now() + (pacing.gapMs || 0), nextPage: steps } : worker) });
+        scheduleDrive(pacing.gapMs || 0);
+        return;
+      }
+      await abortableSleep(typeof MTK.randomGap === 'function' ? MTK.randomGap() : 5000);
     }
   }
   async function scanTab(tabId, job) {
-    const tabUrl = (await withTabRetry(() => chromeApi.tabs.get(tabId))).url || '';
     const currentWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
     const currentWorker = currentWorkers.find((worker) => worker.tabId === tabId);
     if (currentWorker?.scanning) return;
     if (currentWorker) await chromeApi.storage.local.set({ workers: currentWorkers.map((worker) => worker.tabId === tabId ? { ...worker, scanning: true } : worker) });
     try {
-      // Humanized reading pass before parsing (Eclair-style): a couple of quick scroll
-      // steps make the session look like a person skimming results. Failures are ignored;
-      // parsing still proceeds and the re-injection path handles missing content scripts.
-      await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'HUMANIZE' }), 10_000).catch(() => {});
-      const response = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'SCAN_PAGE', query: { keyword: job.keyword, city: job.city, cc: job.cc, page: job.page, url: tabUrl } }));
-      await collectPage(tabId, job, response);
+      // The whole feed scan runs inside collectFeed: extract → save → panels → scroll,
+      // one service-worker-driven iteration at a time (Eclair's MAPS_STEP discipline).
+      await collectFeed(tabId, job);
     } catch (error) {
       try {
         await chromeApi.scripting.executeScript({ target: { tabId }, files: ['shared.js', 'lib/normalize.js', 'lib/selectors.js', 'lib/parse-card.js', 'lib/guard.js', 'lib/parse-panel.js', 'content.js'] });
-        const response = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'SCAN_PAGE', query: { keyword: job.keyword, city: job.city, cc: job.cc, page: job.page, url: tabUrl } }));
-        await collectPage(tabId, job, response);
+        await collectFeed(tabId, job);
       } catch (retryError) {
         await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: retryError.message });
         await chromeApi.tabs.remove(tabId).catch(() => {});
@@ -624,13 +704,10 @@ if (typeof importScripts === 'function') importScripts(
         const tab = await withTabRetry(() => chromeApi.tabs.get(worker.tabId));
         if (tab.discarded) await chromeApi.tabs.update(worker.tabId, { url: tab.url, active: false });
         await MTK.Store.updateJob(job.job_key, { heartbeat_at: Date.now(), lease_expires_at: Date.now() + 120_000, lease_owner: worker.owner });
-        if (worker.nextActionAt && worker.nextActionAt <= Date.now()) {
-          const response = await withTimeout(chromeApi.tabs.sendMessage(worker.tabId, { type: 'NEXT_PAGE' }));
-          if (!response?.ok) throw new Error(response?.error || 'pagination_not_verified');
-          const currentWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
-          await chromeApi.storage.local.set({ workers: currentWorkers.map((entry) => entry.tabId === worker.tabId ? { ...entry, nextActionAt: 0 } : entry) });
-          await scanTab(worker.tabId, job);
-        }
+        // A scheduled breather (panel-streak pacing) is served by the clock, not a
+        // sleep: the worker stays parked until nextActionAt, then scans again.
+        if (worker.nextActionAt && worker.nextActionAt > Date.now()) continue;
+        await scanTab(worker.tabId, job);
       } catch (error) {
         await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: error.message || 'tab_unavailable' });
         await chromeApi.tabs.remove(worker.tabId).catch(() => {});
