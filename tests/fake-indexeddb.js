@@ -3,7 +3,7 @@
 function requestFor(operation, transaction) {
   const request = { result: undefined, error: null, onsuccess: null, onerror: null };
   transaction?._begin();
-  queueMicrotask(() => {
+  const run = () => {
     try {
       if (transaction?._aborted) throw new Error('AbortError');
       request.result = operation();
@@ -15,7 +15,9 @@ function requestFor(operation, transaction) {
     } finally {
       transaction?._end();
     }
-  });
+  };
+  if (transaction) transaction._schedule(run);
+  else queueMicrotask(run);
   return request;
 }
 
@@ -41,16 +43,20 @@ function makeObjectStore(backing, transaction) {
     getAll() { return request(() => [...backing.data.values()].map((value) => structuredClone(value))); },
     count() { return request(() => backing.data.size); },
     openCursor(range, direction = 'next', indexKey) {
-      const entries = [...backing.data.entries()]
-        .filter(([, value]) => !indexKey || range == null || value[indexKey] === range)
-        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      let entries;
       const request = { result: null, error: null, onsuccess: null, onerror: null };
-      let position = direction === 'prev' ? entries.length : 0;
+      let position;
       const step = () => {
         transaction?._begin();
-        queueMicrotask(() => {
+        const run = () => {
           try {
             if (transaction?._aborted) return;
+            if (!entries) {
+              entries = [...backing.data.entries()]
+                .filter(([, value]) => !indexKey || range == null || value[indexKey] === range)
+                .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+              position = direction === 'prev' ? entries.length : 0;
+            }
             if ((direction === 'prev' && position <= 0) || (direction !== 'prev' && position >= entries.length)) {
               request.result = null;
               request.onsuccess?.({ target: request });
@@ -71,7 +77,9 @@ function makeObjectStore(backing, transaction) {
             request.onerror?.({ target: request });
             transaction?._fail(error);
           } finally { transaction?._end(); }
-        });
+        };
+        if (transaction) transaction._schedule(run);
+        else queueMicrotask(run);
       };
       step();
       return request;
@@ -89,7 +97,7 @@ function createIndexedDB() {
   return {
     // Inject request-success/transaction-abort failures without pretending a put is durable.
     failNextCommit(error = new Error('QuotaExceededError'), storeName) { commitFailure = { error, storeName }; },
-    open(name) {
+    open(name, version = 1) {
       const request = { result: null, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, transaction: null };
       queueMicrotask(() => {
         let database = databases.get(name);
@@ -97,6 +105,16 @@ function createIndexedDB() {
         if (!database) {
           database = {
             stores: new Map(),
+            version: 0,
+            transactions: [],
+            activeTransaction: null,
+            startNext() {
+              if (database.activeTransaction) return;
+              const next = database.transactions.shift();
+              if (!next) return;
+              database.activeTransaction = next;
+              next._start();
+            },
             objectStoreNames: { contains(storeName) { return database.stores.has(storeName); } },
             createObjectStore(storeName, options = {}) {
               const store = { options, data: new Map(), nextId: 1, indexes: new Map() };
@@ -105,33 +123,49 @@ function createIndexedDB() {
             },
             transaction(storeNames, mode = 'readonly') {
               const names = [].concat(storeNames);
-              const snapshots = mode === 'readwrite' ? names.map((name) => {
-                const store = database.stores.get(name);
-                return [store, new Map(store.data), store.nextId];
-              }) : [];
+              let snapshots = [];
               const failure = mode === 'readwrite' && commitFailure
                 && (!commitFailure.storeName || names.includes(commitFailure.storeName)) ? commitFailure.error : null;
               if (failure) commitFailure = null;
               let pending = 0;
               let timer;
+              let started = false;
+              let completed = false;
+              const waiting = [];
               const tx = {
                 error: null, oncomplete: null, onabort: null, onerror: null, _aborted: false,
+                _schedule(operation) { if (started) queueMicrotask(operation); else waiting.push(operation); },
+                _start() {
+                  started = true;
+                  snapshots = mode === 'readwrite' ? names.map((name) => {
+                    const store = database.stores.get(name);
+                    return [store, new Map(store.data), store.nextId];
+                  }) : [];
+                  for (const operation of waiting) queueMicrotask(operation);
+                  tx._begin(); tx._end();
+                },
+                _finish() {
+                  completed = true;
+                  database.activeTransaction = null;
+                  database.startNext();
+                },
                 _begin() { pending += 1; clearImmediate(timer); },
                 _end() {
                   pending -= 1;
-                  if (!pending && !tx._aborted) timer = setImmediate(() => {
+                  if (!pending && started && !tx._aborted && !completed) timer = setImmediate(() => {
                     if (failure) tx._fail(failure);
-                    else tx.oncomplete?.({ target: tx });
+                    else { tx.oncomplete?.({ target: tx }); tx._finish(); }
                   });
                 },
                 _fail(error) {
-                  if (tx._aborted) return;
+                  if (tx._aborted || completed) return;
                   tx._aborted = true;
                   tx.error = error;
                   clearImmediate(timer);
                   for (const [store, data, nextId] of snapshots) { store.data = data; store.nextId = nextId; }
                   tx.onerror?.({ target: tx });
                   tx.onabort?.({ target: tx });
+                  tx._finish();
                 },
                 abort() { tx._fail(new Error('AbortError')); },
                 objectStore(storeName) {
@@ -140,15 +174,19 @@ function createIndexedDB() {
                   return makeObjectStore(database.stores.get(nameToUse), tx);
                 }
               };
-              tx._begin(); tx._end();
+              database.transactions.push(tx);
+              database.startNext();
               return tx;
             }
           };
           databases.set(name, database);
         }
         request.result = database;
-        request.transaction = database.transaction([...database.stores.keys()], 'versionchange');
-        if (fresh) request.onupgradeneeded?.({ target: request });
+        if (fresh || version > database.version) {
+          request.transaction = database.transaction([...database.stores.keys()], 'versionchange');
+          request.onupgradeneeded?.({ target: request, oldVersion: database.version, newVersion: version });
+          database.version = version;
+        }
         request.onsuccess?.({ target: request });
       });
       return request;

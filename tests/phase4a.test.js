@@ -165,6 +165,7 @@ function backgroundStub(extraStore = {}) {
       async claimNextJob() { return null; }
     }
   };
+  require('./harness').withDurableStoreStub(MTK);
   return { data, calls, MTK };
 }
 

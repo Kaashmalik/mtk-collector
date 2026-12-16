@@ -35,6 +35,7 @@ function feedStub(jobs = []) {
 }
 
 function loadBackground(fake, MTK, globals = {}) {
+  require('./harness').withDurableStoreStub(MTK);
   loadSources(['lib/guard.js'], { globals: { MTK } });
   loadSources(['background.js'], { fake, globals: { MTK, ...fetchConfigGlobals, ...globals } });
   MTK.randomGap = () => 1; // steps run at test speed (guard.js may have defined a 4-9s gap)

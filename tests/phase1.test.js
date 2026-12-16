@@ -171,6 +171,7 @@ test('blocked result pauses collection, starts cooldown, and leaves the page for
     }
   };
   await fake.chrome.tabs.create({ url: 'https://www.google.com/sorry/index' });
+  require('./harness').withDurableStoreStub(MTK);
   await fake.chrome.storage.local.set({ running: true, workers: [{ tabId: 1, job_key: data.jobs[0].job_key, owner: 'worker' }] });
   fake.chrome.tabs.sendMessage = async () => ({ blocked: true });
   loadSources(['background.js'], { fake, globals: { MTK } });

@@ -177,4 +177,80 @@ function loadScriptText(relativePath) {
   return fs.readFileSync(path.resolve(__dirname, '..', relativePath), 'utf8');
 }
 
-module.exports = { createChrome, eventSlot, loadSource, loadSources, loadScriptText };
+// Adapter for older unit fixtures that spy on a tiny in-memory Store. Phase-2
+// acceptance tests do NOT use it: they exercise the real transactional store.
+function withDurableStoreStub(MTK) {
+  const old = MTK.Store;
+  let runtime = '';
+  let stats = null;
+  const getJob = async (key) => (await old.getAll('jobs')).find((job) => job.job_key === key);
+  const current = async (fence) => {
+    const job = await getJob(fence.jobKey);
+    return Boolean(runtime === fence.runId && job?.status === 'running' && job.lease_owner === fence.owner
+      && job.run_id === fence.runId && (!fence.tabId || job.active_tab_id === fence.tabId));
+  };
+  MTK.Store = {
+    ...old, getJob,
+    async beginRun(id, seed = {}, day) {
+      runtime = id;
+      stats = { ...(stats || seed), leads: Math.max(stats?.leads || 0, seed.leads || 0),
+        jobs: Math.max(stats?.jobs || 0, seed.jobs || 0),
+        daily: { date: day, leads: Math.max(stats?.daily?.date === day ? stats.daily.leads : 0,
+          seed.daily?.date === day ? seed.daily.leads : 0) } };
+      return structuredClone(stats);
+    },
+    async getStats() { return stats ? structuredClone(stats) : null; },
+    isJobCurrent: current,
+    async attachJobToRun(key, owner, runId, tabId) {
+      const job = await getJob(key);
+      if (runtime !== runId || job?.status !== 'running' || (job.lease_owner && job.lease_owner !== owner)) return null;
+      return old.updateJob(key, { lease_owner: owner, run_id: runId, active_tab_id: tabId, lease_expires_at: Date.now() + 120_000 });
+    },
+    async updateJobIfOwner(key, owner, changes, runId) {
+      const job = await getJob(key);
+      if (job?.status !== 'running' || job.lease_owner !== owner || (runId && !(await current({ jobKey: key, owner, runId })))) return null;
+      return old.updateJob(key, changes);
+    },
+    async claimNextJob(owner, now, runId) {
+      const job = await old.claimNextJob?.(owner, now);
+      if (job) await old.updateJob(job.job_key, { status: 'running', lease_owner: owner, run_id: runId, lease_expires_at: Date.now() + 120_000 });
+      return job;
+    },
+    async saveLeadIfOwner(lead, fence, { discover, cap }) {
+      if (!(await current(fence))) return null;
+      const job = await getJob(fence.jobKey);
+      const added = Boolean(discover && !(await old.getAll('leads')).some((row) => row.lead_key === lead.lead_key));
+      if (added && stats.daily.leads >= cap) return { capReached: true, collected: job.collected, stats };
+      if (discover && job.collected >= (job.target || 60)) return { targetReached: true, collected: job.collected, stats };
+      const saved = await old.saveLead(lead);
+      if (added) {
+        stats.leads += 1;
+        stats.daily.leads += 1;
+        await old.updateJob(job.job_key, { collected: Number(job.collected || 0) + 1 });
+      }
+      return { lead: saved, added, collected: Number(job.collected || 0), stats: structuredClone(stats) };
+    },
+    async saveCheckpointIfOwner(fence, checkpoint) {
+      return (await current(fence)) ? old.saveCheckpoint(fence.jobKey, checkpoint) : null;
+    },
+    async finishJobIfOwner(fence, changes) {
+      if (!(await current(fence))) return null;
+      stats.jobs += 1;
+      return old.updateJob(fence.jobKey, changes);
+    },
+    async endRun(id, reason, blockedJob, blockedTab) {
+      if (runtime !== id) return null;
+      runtime = '';
+      const jobs = (await old.getAll('jobs')).filter((job) => job.status === 'running');
+      for (const job of jobs) await old.updateJob(job.job_key, {
+        status: job.job_key === blockedJob ? 'paused' : 'queued',
+        last_error: job.job_key === blockedJob ? 'block_detected' : reason === 'user' ? '' : reason,
+        lease_owner: '', lease_expires_at: 0, active_tab_id: job.job_key === blockedJob ? blockedTab : null
+      });
+      return jobs;
+    }
+  };
+  return MTK;
+}
+
+module.exports = { createChrome, eventSlot, loadSource, loadSources, loadScriptText, withDurableStoreStub };

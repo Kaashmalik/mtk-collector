@@ -47,9 +47,43 @@ it after **two consecutive clean polls**, so a half-solved page never counts as
 solved. Resuming never reloads a page the human already solved. Hidden captcha
 widgets (display:none reCAPTCHA frames) do not count as blocks. Content-script
 keep-alive pings (`PING_CONTENT`) help with idle shutdown but cannot guarantee
-worker survival. The scan lock is process-local and acquired before any await;
+worker survival.
+
+The scan lock is process-local and acquired before any await;
 persisted `scanning` is diagnostic only. Stale flags are logged and recovered on
-restart. Full run-generation fencing and bounded scheduling remain Phase 2 work.
+restart.
+
+### Run fencing and durable counters (lead-engine Phase 2)
+
+Every Start creates a run generation (`run.id`); every lease carries a
+`{runId, owner, jobKey, tabId}` fence that is re-checked before each feed step,
+panel read, lead save, checkpoint, finish and requeue, all through
+owner-and-run compare-and-update store methods. A scan whose lease moved to
+another owner, a step that outlives a Stop/Start, and a cancelled job's late
+facts are all rejected instead of committed. Control-plane operations (Start,
+Stop, block handling, resume, run creation) are serialized through one promise
+queue; worker-list mutations go through serialized state writes, so a Stop
+during tab creation cannot publish a stale worker into the next run. The
+scheduler is single-flight: concurrent alarm/drive triggers coalesce into one
+pass with a bounded follow-up, and `isRunning()` fails closed on storage
+errors.
+
+Counters (total leads, daily-cap usage, finished jobs) live in the IndexedDB
+`execution` store and are mirrored to `chrome.storage` for the UI; the storage
+mirror is never the source of truth (`GET_STATE` re-reads the durable counters).
+The 300/day cap and the job target are enforced **per committed lead inside the
+save transaction** — a failed lead write rolls back its budget, seen marker and
+job progress together, so a crash or block cannot burn cap budget or overshoot
+the target by a whole page. Quiet hours arriving mid-run park the job
+(`last_error: 'quiet_hours'`, no attempt burned) and release its tab. Closing or
+replacing a tab requeues only the job that tab still owns.
+
+On restart the worker reconciles before scheduling: leases whose tab died or
+whose job is no longer owned requeue as `reconciled_after_restart` without
+burning attempts, cancelled jobs stay cancelled, live workers keep their owner
+and persisted breather (`next_action_at`), and orphaned tabs are reaped after
+boot. Readiness gating (page-ready and tab listeners) waits for this
+reconciliation, so no scan can start against pre-boot state.
 
 ### Parsing and enrichment
 
@@ -73,10 +107,11 @@ homepage plus two same-host contact pages with at least one second between
 requests. Website 429/403/challenge responses have isolated soft counters; three
 disable website enrichment for the day without firing Google's cooldown ladder.
 
-### Storage and poll path (DB v4)
+### Storage and poll path (DB v5)
 
-IndexedDB holds leads, jobs, checkpoints, events, a `seen` store, and a sync
-`outbox` (v4). The side-panel poll path stays O(log n): counts come from
+IndexedDB holds leads, jobs, checkpoints, events, a `seen` store, a sync
+`outbox`, and an `execution` store (run id plus the durable lead/job/daily
+counters, v5). The side-panel poll path stays O(log n): counts come from
 indexes (`count`/`count`-with-key on `phone_e164`, `website_domain`, `email`,
 outbox `status`), and recent events come from a reverse-cursor `tail` — never
 `getAll` over whole stores. The events store is trimmed at 5,000 rows on every
@@ -87,7 +122,9 @@ compatible hit is found; conflicting place IDs/CIDs cannot merge sibling branche
 
 All store operations wait for transaction completion, not only request success.
 Failure-injection tests cover a successful write followed by a transaction abort.
-The fake IDB harness models completion/abort/rollback, not all real IDB scheduling.
+The fake IDB harness models completion/abort/rollback and serializes transactions
+against the same scope the way real IDB does, but it is still not a full browser
+implementation.
 
 ### Backup, restore and download safety (lead-engine Phase 1)
 

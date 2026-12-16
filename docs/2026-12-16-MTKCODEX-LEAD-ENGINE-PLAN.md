@@ -778,7 +778,7 @@ Warnings: parser drift, feed timeout, growing enrichment queue, oldest pending a
 
 - [x] Approve extension Phase 1 scope; reproduce critical collector failures.
 - [ ] Correct browser parsing, download, backup and pending-work safety. *(Extension changes and Node tests implemented; real Chrome acceptance pending, see §15.5.)*
-- [ ] Prove ownership/restart/cancellation recovery.
+- [ ] Prove ownership/restart/cancellation recovery. *(Durable engine with run fencing implemented and covered by Node regressions, see §15.5; real-Chrome restart/worker-kill acceptance pending.)*
 - [ ] Separate discovery/enrichment with resource bounds.
 - [ ] Approve catalog, keyword packs, source scope and UI terminology.
 - [ ] Preserve structured evidence and client/partner purpose through CRM.
@@ -827,6 +827,41 @@ pre-restore backup remains the recovery path for a later settings-write failure.
 Backup files do not transfer pending payloads to another browser; restore preserves
 the current browser's unresolved queue. Rotate/revoke tokens exposed in old backups.
 
+**16 December 2026 — extension-side Phase 2 (durable engine with run fencing),
+local working-tree implementation.** Reviewed `phase2-durable-engine.txt` and
+implemented its run generations, fenced compare-and-update job mutations,
+single-flight scheduling, in-run quiet-hours parking, restart reconciliation and
+owner-checked tab handling — with deliberate deviations where the supplied patch
+had data-safety gaps, rather than applying it verbatim. No release, commit, push,
+deployment or live collection is implied by these edits.
+
+Baseline before Phase 2 edits: `node --test` **97 passed, 0 failed**. The Phase 2
+acceptance suite (`tests/plan-phase2.test.js`) was written first and reproduced
+the gaps on that baseline. After changes, `node --test`: **117 passed, 0 failed**
+on Windows / Node **v24.19.0**, including 20 Phase 2 tests.
+
+| Supplied-patch behavior | Implemented result (deviations noted) |
+|---|---|
+| Run generations | Every Start mints a `run.id`; each lease carries a `{runId, owner, jobKey, tabId}` fence re-checked before every step/panel/save/checkpoint/finish/requeue through owner-and-run compare-and-update store methods |
+| Daily cap / counters | **Deviation:** counters live in an IndexedDB `execution` store (DB v4→v5), published to `chrome.storage` only as a UI mirror; cap and job target are enforced per committed lead inside one `saveLeadIfOwner` transaction. The supplied patch counted the lead before saving it, so a failed save burned cap budget; the atomic commit rolls back lead, budget, seen marker and job progress together |
+| Control plane | Start/Stop/block handling/resume and run creation serialize through one `control()` promise queue; worker-list mutations go through serialized `stateWrite`/`mutateWorkers`, so a Stop during tab creation cannot publish a stale worker into the next run; `isRunning()` fails closed on storage errors |
+| Scheduling | Single-flight `drive()` with a bounded follow-up pass; scans launch without awaiting; quiet hours arriving mid-run park the job (`last_error: 'quiet_hours'`, no attempt burned) and release its tab; readiness cannot skip a persisted breather |
+| Restart reconciliation | Dead tabs and orphaned leases requeue as `reconciled_after_restart` without burning attempts, cancelled jobs stay cancelled, live workers keep their owner and `next_action_at`, orphan tabs are reaped after boot, and page-ready/tab listeners wait on the reconciliation barrier |
+| Tab lifecycle | `onRemoved`/`onReplaced`/`onUpdated` act only through `updateJobIfOwner`; a replacement keeps the new owner and progress while the old tab's late scan is fenced out; CANCEL_JOB closes the tab the job still owns |
+
+Supporting changes: `ownerPrefix` uses `crypto.randomUUID()`; the fake-IDB
+harness now serializes transactions against a shared scope like real IDB
+(Phase 1's harness modeled only completion/abort/rollback); older unit suites
+keep their tiny in-memory Store through a `withDurableStoreStub` adapter, while
+the Phase 2 acceptance tests run the real transactional store with
+commit-failure injection.
+
+**Remaining acceptance:** Phase 2 guarantees are Node-harness results. Real
+service-worker restarts, genuine IDB transaction interleaving under load, and a
+worker-kill exercise in real Chrome are still required, in addition to the
+Phase 1 offline Chrome items above.
+
+
 ## 16. References
 
 ### Local sources inspected for this plan
@@ -854,4 +889,4 @@ Chrome offscreen API: https://developer.chrome.com/docs/extensions/reference/api
 
 ---
 
-**Prepared:** 16 December 2026. **Implementation status:** extension Phase 1 changes and Node regressions implemented locally; browser/CRM gates pending. **Next recommended action:** review the diff and complete offline Chrome acceptance before advancing to the durable-engine phase.
+**Prepared:** 16 December 2026. **Implementation status:** extension Phase 1 and Phase 2 (durable engine) changes and Node regressions implemented locally; browser/CRM gates pending. **Next recommended action:** review the diff and complete offline Chrome acceptance (including restart/worker-kill exercises) before advancing further.

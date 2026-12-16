@@ -47,6 +47,7 @@ function stubWithRealGuard(jobs = []) {
 }
 // Loads the real guard into the stub, then the background orchestrator on top.
 function loadBackgroundWithRealGuard(fake, MTK) {
+  require('./harness').withDurableStoreStub(MTK);
   loadSources(['lib/guard.js'], { globals: { MTK } });
   loadSources(['background.js'], { fake, globals: { MTK, ...fetchConfigGlobals } });
   return fake.chrome.runtime.onMessage.listeners()[0];

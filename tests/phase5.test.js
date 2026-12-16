@@ -70,6 +70,7 @@ function stubWithRealGuard(jobs = []) {
       async addEvent(event) { calls.events.push(event); data.events.push(event); }
     }
   };
+  require('./harness').withDurableStoreStub(MTK);
   return { data, calls, MTK };
 }
 
@@ -147,4 +148,3 @@ test('EXPORT_CSV_SELECTED downloads a collector-named CSV with only the requeste
   assert.equal(selected.length, 1);
   assert.equal(selected[0].filename, result.filename);
 });
-

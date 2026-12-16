@@ -10,7 +10,8 @@ if (typeof importScripts === 'function') importScripts(
   const ALARM_NAME = 'mtk-collector-tick';
   const VERSION = '1.1.0'; // keep in sync with manifest.json
   const chromeApi = globalThis.chrome;
-  const ownerPrefix = `worker-${Date.now().toString(36)}`;
+  const ownerPrefix = `worker-${crypto.randomUUID()}`;
+  const bootAt = Date.now();
   let ownerSequence = 0;
   const activeScans = new Set();
   let offscreenInFlight = null;
@@ -18,6 +19,12 @@ if (typeof importScripts === 'function') importScripts(
   let activeDrives = 0;
   let activeMutations = 0;
   let drainInFlight = null;
+  let driveInFlight = null;
+  let driveAgain = false;
+  let controlTail = Promise.resolve();
+  let stateTail = Promise.resolve();
+  let bootReady;
+  let reconciled = false;
   let industriesPromise;
   let scoringConfigPromise;
   const dailyKey = () => `daily-${new Date().toISOString().slice(0, 10)}`;
@@ -82,7 +89,8 @@ if (typeof importScripts === 'function') importScripts(
       MTK.Store.getAll('leads'), MTK.Store.getAll('jobs'), MTK.Store.getAll('checkpoints'), MTK.Store.getAll('events'), MTK.Store.getAll('seen'),
       chromeApi.storage.local.get(['settings', 'guard', 'stats'])
     ]);
-    return MTK.createBackup({ leads, jobs, checkpoints, events, seen, settings: local.settings || {}, guard: local.guard || {}, stats: local.stats || {} });
+    const stats = typeof MTK.Store.getStats === 'function' ? await MTK.Store.getStats() : null;
+    return MTK.createBackup({ leads, jobs, checkpoints, events, seen, settings: local.settings || {}, guard: local.guard || {}, stats: stats || local.stats || {} });
   }
   async function dailyBackup() {
     const day = dailyKey();
@@ -109,7 +117,7 @@ if (typeof importScripts === 'function') importScripts(
       // All database replacement and sent-history removal commit together. Never swallow
       // an outbox read error or clear pending work to restore it one row at a time.
       const undeliveredKept = await MTK.Store.replaceFromBackup(backup);
-      await chromeApi.storage.local.set({ running: false, workers: [], settings: restoredSettings,
+      await chromeApi.storage.local.set({ running: false, run: { id: '', reason: 'restore' }, workers: [], settings: restoredSettings,
         guard: backup.guard || {}, stats: backup.stats || {} });
       await chromeApi.storage.local.remove(['lastBackupDay']);
       await event('backup_restored', { leads: backup.leads.length, undelivered_kept: undeliveredKept });
@@ -127,16 +135,18 @@ if (typeof importScripts === 'function') importScripts(
     });
   }
   async function isRunning() {
-    try { return (await chromeApi.storage.local.get(['running'])).running === true; } catch (_) { return true; }
+    try { return (await chromeApi.storage.local.get(['running'])).running === true; } catch (_) { return false; }
   }
   // Every pacing sleep resolves early the moment `running` flips false, so STOP is instant
   // even in the middle of a long 60-120s breather or a panel sequence.
-  function abortableSleep(ms, intervalMs = 400) {
+  function abortableSleep(ms, intervalMs = 400, fence = null) {
     return new Promise((resolve) => {
       const startedAt = Date.now();
       const timer = setInterval(async () => {
         const elapsed = Date.now() - startedAt;
-        if (!(await isRunning()) || elapsed >= ms) { clearInterval(timer); resolve(); return; }
+        let current = false;
+        try { current = await (fence ? stillCurrent(fence) : isRunning()); } catch (_) { /* fail closed */ }
+        if (!current || elapsed >= ms) { clearInterval(timer); resolve(); return; }
       }, Math.max(25, Math.min(intervalMs, ms || intervalMs)));
       if (typeof timer.unref === 'function') timer.unref();
     });
@@ -255,7 +265,99 @@ if (typeof importScripts === 'function') importScripts(
     });
   } catch (_) { /* notification listeners are optional */ }
 
-  async function state() { return chromeApi.storage.local.get(['running', 'workers', 'settings']); }
+  async function state() { return chromeApi.storage.local.get(['running', 'run', 'workers', 'settings']); }
+  function control(operation) {
+    const pending = controlTail.then(operation);
+    controlTail = pending.catch(() => {});
+    return pending;
+  }
+  function stateWrite(operation) {
+    const pending = stateTail.then(operation);
+    stateTail = pending.catch(() => {});
+    return pending;
+  }
+  function mutateWorkers(change) {
+    return stateWrite(async () => {
+      const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+      const next = change(workers);
+      await chromeApi.storage.local.set({ workers: next });
+      return next;
+    });
+  }
+  async function getJob(jobKey) { return MTK.Store.getJob(jobKey); }
+  function newRunId() { return `run-${crypto.randomUUID()}`; }
+  async function ensureRunUnlocked() {
+    const local = await chromeApi.storage.local.get(['running', 'run', 'stats']);
+    if (!local.running) return '';
+    const run = local.run?.id ? local.run : { id: newRunId(), started_at: Date.now() };
+    const stats = await MTK.Store.beginRun(run.id, local.stats || {}, dailyKey());
+    await stateWrite(() => chromeApi.storage.local.set({ run, stats }));
+    return run.id;
+  }
+  async function ensureRun() {
+    await bootReady;
+    return control(ensureRunUnlocked);
+  }
+  async function stillCurrent(fence) {
+    if (!fence?.runId || !fence.owner) return false;
+    const local = await chromeApi.storage.local.get(['running', 'run']);
+    return local.running === true && local.run?.id === fence.runId && MTK.Store.isJobCurrent(fence);
+  }
+  function publishStats() {
+    return stateWrite(async () => {
+      const stats = await MTK.Store.getStats();
+      if (stats) await chromeApi.storage.local.set({ stats });
+      return stats;
+    });
+  }
+  async function releaseWorker(tabId, fence, close = false) {
+    let removed = false;
+    await mutateWorkers((workers) => workers.filter((worker) => {
+      const mine = worker.tabId === tabId && worker.job_key === fence.jobKey && worker.owner === fence.owner
+        && (!worker.runId || worker.runId === fence.runId);
+      if (mine) removed = true;
+      return !mine;
+    }));
+    if (removed && close) {
+      const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+      if (!workers.some((worker) => worker.tabId === tabId)) await chromeApi.tabs.remove(tabId).catch(() => {});
+    }
+    return removed;
+  }
+  function updateOwned(fence, changes) {
+    return MTK.Store.updateJobIfOwner(fence.jobKey, fence.owner, changes, fence.runId);
+  }
+  async function parkJob(tabId, fence, reason) {
+    const parked = await updateOwned(fence, { status: 'queued', lease_owner: '', lease_expires_at: 0,
+      active_tab_id: null, last_error: reason });
+    if (!parked) return false;
+    await releaseWorker(tabId, fence, true);
+    return true;
+  }
+  async function mayAct(tabId, fence) {
+    if (!(await stillCurrent(fence))) return false;
+    const local = await chromeApi.storage.local.get(['settings', 'guard']);
+    if (typeof MTK.withinActiveHours === 'function' && !MTK.withinActiveHours(local.settings?.activeHours)) {
+      if (await parkJob(tabId, fence, 'quiet_hours')) {
+        await chromeApi.storage.local.set({ quiet: true });
+        await event('quiet_hours', { job_key: fence.jobKey, in_run: true });
+      }
+      return false;
+    }
+    if (local.guard?.requiresHuman || local.guard?.stopForDay || Number(local.guard?.cooldownUntil || 0) > Date.now()) return false;
+    return stillCurrent(fence);
+  }
+  async function commitLead(record, fence, discover = false) {
+    if (!(await stillCurrent(fence))) return null;
+    const result = await MTK.Store.saveLeadIfOwner(record, fence, {
+      discover, day: dailyKey(), cap: MTK.GUARD_DEFAULTS.dailyLeadCap
+    });
+    if (result) await publishStats();
+    return result;
+  }
+  function launchScan(tabId, job) {
+    void scanTab(tabId, job).catch((error) => event('scan_failed', { job_key: job.job_key, reason: error.message }));
+  }
   async function event(type, details = {}) {
     try { await MTK.Store.addEvent({ type, details }); } catch (error) { console.error('event write failed', error); }
   }
@@ -344,55 +446,64 @@ if (typeof importScripts === 'function') importScripts(
     return `https://www.google.com/maps/search/${encodeURIComponent(query)}?hl=en&gl=${encodeURIComponent(job.cc || '')}`;
   }
   async function start(jobs = []) {
+    await bootReady;
+    await control(async () => {
     const existing = new Set((await MTK.Store.getAll('jobs')).map((job) => job.job_key));
     for (const job of jobs) {
       const jobKey = job.job_key || MTK.jobKey(job);
       if (!existing.has(jobKey)) await MTK.Store.saveJob({ ...job, job_key: jobKey, status: 'queued', target: job.target || 60, collected: 0, page: 1, attempts: 0 });
     }
-    await chromeApi.storage.local.set({ running: true });
+    await stateWrite(() => chromeApi.storage.local.set({ running: true }));
+    await ensureRunUnlocked();
     await event('start', { jobs: jobs.length });
+    });
     await drive();
     return { ok: true };
   }
-  async function stop(reason = 'user') {
-    await chromeApi.storage.local.set({ running: false, workers: [] });
+  async function stop(reason = 'user', expectedFence = null) {
+    await bootReady;
+    return control(async () => {
+    if (expectedFence) {
+      const valid = expectedFence.owner ? await stillCurrent(expectedFence)
+        : (await chromeApi.storage.local.get(['run'])).run?.id === expectedFence.runId;
+      if (!valid) return { ok: false, error: 'stale_run' };
+    }
+    const local = await chromeApi.storage.local.get(['running', 'run', 'workers']);
+    const runId = local.running ? await ensureRunUnlocked() : local.run?.id || '';
+    const allJobs = await MTK.Store.getAll('jobs');
+    if (runId) await MTK.Store.endRun(runId, reason);
+    await stateWrite(() => chromeApi.storage.local.set({ running: false, workers: [],
+      run: { id: '', ended_at: Date.now(), reason } }));
     stopChallengeWatch();
     setBadge('');
     try { await chromeApi.notifications?.clear?.(CHALLENGE_NOTIFICATION_ID); } catch (_) { /* best effort */ }
-    const allJobs = await MTK.Store.getAll('jobs');
-    for (const job of allJobs.filter((entry) => entry.status === 'running')) await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, last_error: reason === 'user' ? '' : reason });
-    const tabs = await chromeApi.tabs.query({});
-    for (const tab of tabs) {
-      const tracked = allJobs.some((job) => job.active_tab_id === tab.id);
-      if (tracked) await chromeApi.tabs.remove(tab.id).catch(() => {});
-    }
+    const tabs = new Set([...(local.workers || []).map((worker) => worker.tabId), ...allJobs.map((job) => job.active_tab_id)].filter(Boolean));
+    for (const tabId of tabs) await chromeApi.tabs.remove(tabId).catch(() => {});
     await event('stop', { reason });
     return { ok: true };
+    });
   }
-  async function blockDetected(tabId, job, guardState, { kind = 'captcha' } = {}) {
+  async function blockDetected(tabId, job, guardState, { kind = 'captcha', fence } = {}) {
+    return control(async () => {
+    if (!fence || !(await stillCurrent(fence))) return;
     const result = MTK.recordBlock(guardState);
     const cooldownMinutes = MTK.nextCooldown(result.strikes);
     const challenge = { at: new Date().toISOString(), kind, tabId, jobKey: job.job_key, cooldownMinutes, solvedAt: null, resolvedBy: '' };
-    await chromeApi.storage.local.set({ guard: { ...result, challenge }, running: false });
+    if (!(await MTK.Store.endRun(fence.runId, 'paused_after_block', job.job_key, tabId))) return;
+    const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+    await stateWrite(() => chromeApi.storage.local.set({ guard: { ...result, challenge }, running: false, workers: [],
+      run: { id: '', ended_at: Date.now(), reason: 'block' } }));
     await appendChallengeLog({ at: challenge.at, event: 'blocked', kind, job_key: job.job_key, cooldown_minutes: cooldownMinutes });
-    await MTK.Store.updateJob(job.job_key, { status: 'paused', lease_owner: '', lease_expires_at: 0, last_error: 'block_detected', active_tab_id: tabId });
     await event('block', { tabId, job_key: job.job_key, kind, cooldown_minutes: cooldownMinutes, stopForDay: result.stopForDay });
-    const jobs = await MTK.Store.getAll('jobs');
-    const tabs = await withTabRetry(() => chromeApi.tabs.query({})).catch(() => []);
-    for (const tab of tabs) {
-      if (tab.id === tabId) continue;
-      const otherJob = jobs.find((entry) => entry.active_tab_id === tab.id);
-      if (otherJob) {
-        await MTK.Store.updateJob(otherJob.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: 'paused_after_block' });
-        await chromeApi.tabs.remove(tab.id).catch(() => {});
-      }
-    }
-    await chromeApi.storage.local.set({ workers: [] });
+    for (const worker of workers) if (worker.tabId !== tabId) await chromeApi.tabs.remove(worker.tabId).catch(() => {});
     await showChallengeNotification(challenge);
     setBadge('!');
     startChallengeWatch(tabId, job.job_key);
+    });
   }
   async function resumeAfterHuman() {
+    await bootReady;
+    const prepared = await control(async () => {
     const local = await chromeApi.storage.local.get(['guard']);
     const guard = local.guard || {};
     const today = dailyKey();
@@ -410,23 +521,31 @@ if (typeof importScripts === 'function') importScripts(
       if (tab && /^https:\/\/(www\.)?google\.com\//.test(tab.url || '')) reused.push({ job, tabId });
       else requeue.push(job);
     }
-    await chromeApi.storage.local.set({ guard: { ...guard, stopForDay: false, requiresHuman: false, challenge: null }, running: true });
+    const runId = newRunId();
+    const stats = await MTK.Store.beginRun(runId, (await chromeApi.storage.local.get(['stats'])).stats || {}, dailyKey());
+    await stateWrite(() => chromeApi.storage.local.set({ guard: { ...guard, stopForDay: false, requiresHuman: false, challenge: null },
+      running: true, run: { id: runId, started_at: Date.now() }, stats }));
     const now = Date.now();
     const workers = [];
     const runningJobs = [];
     for (const { job, tabId } of reused) {
-      const running = await MTK.Store.updateJob(job.job_key, { status: 'running', lease_owner: `resume-${now}`, lease_expires_at: now + 120_000, active_tab_id: tabId, heartbeat_at: now, last_error: '' });
+      if (workers.length >= MTK.GUARD_DEFAULTS.maxTabs) { requeue.push(job); continue; }
+      const owner = `${ownerPrefix}-${++ownerSequence}`;
+      const running = await MTK.Store.updateJob(job.job_key, { status: 'running', lease_owner: owner, run_id: runId, lease_expires_at: now + 120_000, active_tab_id: tabId, heartbeat_at: now, last_error: '' });
       if (running) runningJobs.push({ job: running, tabId });
-      workers.push({ tabId, job_key: job.job_key, owner: `resume-${now}`, nextActionAt: 0 });
+      workers.push({ tabId, job_key: job.job_key, owner, runId, nextActionAt: 0 });
     }
     for (const job of requeue) await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
-    if (workers.length) await chromeApi.storage.local.set({ workers });
+    await mutateWorkers(() => workers);
     stopChallengeWatch();
     setBadge('');
     try { await chromeApi.notifications?.clear?.(CHALLENGE_NOTIFICATION_ID); } catch (_) { /* best effort */ }
     await appendChallengeLog({ at: new Date().toISOString(), event: 'resumed', resolved_by: 'human', jobs: paused.length, reused_tabs: reused.length });
     await event('human_resumed', { jobs: paused.length, reused_tabs: reused.length });
-    for (const { job, tabId } of runningJobs) await scanTab(tabId, job);
+    return { ok: true, runningJobs };
+    });
+    if (!prepared.ok) return prepared;
+    for (const { job, tabId } of prepared.runningJobs) await scanTab(tabId, job);
     await drive();
     return { ok: true };
   }
@@ -450,7 +569,7 @@ if (typeof importScripts === 'function') importScripts(
     const guard = await websiteGuardState();
     return Number(guard.blocks || 0) < 3;
   }
-  async function enrichWebsite(record, tabId, job) {
+  async function enrichWebsite(record, tabId, job, fence) {
     const stored = await chromeApi.storage.local.get(['settings']);
     if (!stored.settings?.websiteEnrichment || !record.website || record.email || record.email_list?.length) return record;
     if (!await websiteEnrichmentEnabled()) return record;
@@ -458,17 +577,19 @@ if (typeof importScripts === 'function') importScripts(
     if (!granted) { await event('website_permission_missing', { lead_key: record.lead_key }); return record; }
     try {
       await ensureOffscreen();
+      if (!(await mayAct(tabId, fence))) return record;
       const result = await withTimeout(chromeApi.runtime.sendMessage({ target: 'offscreen', type: 'ENRICH_WEBSITE', website: record.website }), 60_000);
+      if (!(await stillCurrent(fence))) return record;
       if (result?.blocked) {
         await recordWebsiteBlock(record);
         const blocked = { ...record, stages: { ...(record.stages || {}), website: 'blocked' } };
-        await MTK.Store.saveLead(blocked);
+        await commitLead(blocked, fence);
         return blocked;
       }
       if (!result?.ok) {
         await event('website_failed', { lead_key: record.lead_key, reason: result?.reason || 'no_offscreen_response' });
         const failed = { ...record, stages: { ...(record.stages || {}), website: 'failed' } };
-        await MTK.Store.saveLead(failed);
+        await commitLead(failed, fence);
         return failed;
       }
       const { ok: _ok, ...websiteData } = result;
@@ -479,7 +600,7 @@ if (typeof importScripts === 'function') importScripts(
         if (result[field] != null && result[field] !== '' && (!Array.isArray(result[field]) || result[field].length)) enriched.field_sources[field] = { v: result[field], src: 'website', at: now, conf: 0.95 };
       }
       enriched.confidence = enriched.phone && enriched.website_alive === 'yes' ? 0.95 : enriched.confidence;
-      await MTK.Store.saveLead(enriched);
+      await commitLead(enriched, fence);
       return enriched;
     } catch (error) {
       await event('website_failed', { lead_key: record.lead_key, reason: error.message || 'website_stage_error' });
@@ -496,11 +617,12 @@ if (typeof importScripts === 'function') importScripts(
 
   // Shapes and saves the records from one feed step exactly like the old per-page
   // path: country context, confidence, phone parsing, dedupe, provenance.
-  async function saveStepRecords(job, rawRecords, settings, collectedStart) {
+  async function saveStepRecords(job, rawRecords, settings, collectedStart, fence) {
     const savedRecords = [];
     let added = 0;
     let collected = collectedStart;
     for (const raw of rawRecords) {
+      if (!(await mayAct(fence.tabId, fence))) return { records: savedRecords, added, collected, fenced: true };
       if (raw.sponsored && !settings.includeSponsored) continue;
       const cardIndex = raw.card_index;
       const record = { ...raw, country_code: job.cc, city: job.city, region: job.region || '', collected_from_country: settings.collectedFromCountry || '', last_seen: new Date().toISOString(), freshness: 'unverified' };
@@ -515,10 +637,14 @@ if (typeof importScripts === 'function') importScripts(
       const duplicate = await MTK.Store.findDuplicate(record);
       if (duplicate) record.lead_key = duplicate.lead_key;
       else record.lead_key = await MTK.leadKey(record);
-      const saved = await MTK.Store.saveLead(record);
-      if (record.place_id) await MTK.Store.markSeen(record.place_id);
-      savedRecords.push({ record: saved, cardIndex });
-      if (!duplicate) { collected += 1; added += 1; }
+      const saved = await commitLead(record, fence, true);
+      if (!saved) return { records: savedRecords, added, collected, fenced: true };
+      collected = saved.collected;
+      if (saved.capReached) return { records: savedRecords, added, collected, capReached: true };
+      if (saved.targetReached) break;
+      savedRecords.push({ record: saved.lead, cardIndex });
+      if (saved.added) added += 1;
+      if (saved.stats.daily.leads >= MTK.GUARD_DEFAULTS.dailyLeadCap) return { records: savedRecords, added, collected, capReached: true };
     }
     return { records: savedRecords, added, collected };
   }
@@ -526,20 +652,22 @@ if (typeof importScripts === 'function') importScripts(
   // Panel enrichment happens while the extracted cards are still rendered — Maps
   // virtualises them away once the feed scrolls, so card indexes must be used now.
   // Returns the number of panels opened, or null when a block paused the job.
-  async function enrichStepPanels(tabId, job, savedRecords) {
+  async function enrichStepPanels(tabId, job, savedRecords, fence) {
     let panelCount = 0;
     for (const entry of savedRecords) {
       if (panelCount >= PANELS_PER_STEP || !MTK.panelWorthOpening(entry.record)) continue;
       // Stop stays instant mid-run: the sleep is abortable and the loop checks the
       // running flag between panels (records already saved are kept, of course).
-      if (!(await isRunning())) return panelCount;
+      if (!(await mayAct(tabId, fence))) return null;
       panelCount += 1;
-      await abortableSleep(MTK.randomGap());
+      await abortableSleep(MTK.randomGap(), 400, fence);
       try {
+        if (!(await mayAct(tabId, fence))) return null;
         const panelResult = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'READ_PANEL', cardIndex: entry.cardIndex, name: entry.record.name }), 10_000);
+        if (!(await stillCurrent(fence))) return null;
         if (panelResult?.blocked) {
           const local = await chromeApi.storage.local.get(['guard']);
-          await blockDetected(tabId, job, local.guard || {}, { kind: panelResult.kind || 'captcha' });
+          await blockDetected(tabId, job, local.guard || {}, { kind: panelResult.kind || 'captcha', fence });
           return null;
         }
         if (!panelResult?.panel) {
@@ -569,7 +697,7 @@ if (typeof importScripts === 'function') importScripts(
         // the lead passes the export gate instead of being stuck at 'unverified'.
         enriched.freshness = 'fresh';
         enriched.last_verified_at = new Date().toISOString();
-        await MTK.Store.saveLead(enriched);
+        if (!(await commitLead(enriched, fence))) return null;
         entry.record = enriched;
       } catch (error) {
         await event('panel_skipped', { job_key: job.job_key, reason: error.message });
@@ -579,24 +707,23 @@ if (typeof importScripts === 'function') importScripts(
   }
 
   // Closes out a finished feed job: bookkeeping, stats, worker cleanup, next job.
-  async function finishFeedJob(tabId, job, collected, startedCollected, steps, reason) {
-    await MTK.Store.updateJob(job.job_key, { collected, page: steps, status: 'done', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
-    const stats = await chromeApi.storage.local.get(['stats']);
-    const delta = Math.max(0, collected - startedCollected);
-    const daily = stats.stats?.daily?.date === dailyKey() ? stats.stats.daily : { date: dailyKey(), leads: 0 };
-    await chromeApi.storage.local.set({ stats: { ...(stats.stats || {}), leads: (stats.stats?.leads || 0) + delta, jobs: (stats.stats?.jobs || 0) + 1, daily: { ...daily, leads: daily.leads + delta } } });
-    await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
-    await chromeApi.tabs.remove(tabId).catch(() => {});
+  async function finishFeedJob(tabId, job, collected, startedCollected, steps, reason, fence) {
+    if (!(await stillCurrent(fence))) return;
+    const done = await MTK.Store.finishJobIfOwner(fence, { page: steps, feed_steps: steps, status: 'done',
+      lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
+    if (!done) return;
+    await publishStats();
+    await releaseWorker(tabId, fence, true);
     await event('job_done', { job_key: job.job_key, collected, reason });
-    await drive();
+    scheduleDrive(0);
   }
 
-  async function collectFeed(tabId, job) {
+  async function collectFeed(tabId, job, fence) {
     const tabUrl = (await withTabRetry(() => chromeApi.tabs.get(tabId))).url || '';
-    const settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
+    let settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
     const startedCollected = Number(job.collected || 0);
     let collected = startedCollected;
-    let steps = 0;
+    let steps = Number(job.feed_steps || 0);
     let stable = 0;
     let lastHeight = 0;
     let notReadyTries = 0;
@@ -605,13 +732,16 @@ if (typeof importScripts === 'function') importScripts(
     let panelLimit = Number(job.panel_streak_limit || 0) || (typeof MTK.newPanelLimit === 'function' ? MTK.newPanelLimit() : 30);
     while (true) {
       // STOP is honored between every step; already-saved records are kept.
-      if (!(await isRunning())) return;
+      if (!(await mayAct(tabId, fence))) return;
+      settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
       // The loop can outlive a single lease window on long feeds, so renew it.
-      await MTK.Store.updateJob(job.job_key, { heartbeat_at: Date.now(), lease_expires_at: Date.now() + 120_000 });
+      if (!(await updateOwned(fence, { heartbeat_at: Date.now(), lease_expires_at: Date.now() + 120_000 }))) return;
+      if (!(await mayAct(tabId, fence))) return;
       const response = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'FEED_STEP', query: { keyword: job.keyword, city: job.city, cc: job.cc, page: steps + 1, url: tabUrl } }));
+      if (!(await stillCurrent(fence))) return;
       if (response.blocked) {
         const local = await chromeApi.storage.local.get(['guard']);
-        await blockDetected(tabId, job, local.guard || {}, { kind: response.kind || 'captcha' });
+        await blockDetected(tabId, job, local.guard || {}, { kind: response.kind || 'captcha', fence });
         return;
       }
       // The feed renders asynchronously — give it a bounded number of tries before
@@ -619,60 +749,70 @@ if (typeof importScripts === 'function') importScripts(
       if (!response.feedReady || (!everCards && !Number(response.cardCount || 0) && !response.noResults)) {
         notReadyTries += 1;
         if (notReadyTries >= FEED_READY_TRIES) {
-          await MTK.Store.updateJob(job.job_key, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, last_error: 'feed_not_ready' });
-          await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
+          if (!(await updateOwned(fence, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, last_error: 'feed_not_ready' }))) return;
+          await releaseWorker(tabId, fence);
           await event('parser_drift', { job_key: job.job_key, card_count: 0, reason: 'feed_not_ready' });
           return;
         }
-        await abortableSleep(Number(globalThis.MTK_FEED_RETRY_MS ?? 2500));
+        await abortableSleep(Number(globalThis.MTK_FEED_RETRY_MS ?? 2500), 400, fence);
         continue;
       }
       notReadyTries = 0;
       if (Number(response.cardCount || 0) > 0) everCards = true;
       if (response.drift && everCards) {
-        await MTK.Store.updateJob(job.job_key, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, last_error: 'parser_drift' });
-        await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
+        if (!(await updateOwned(fence, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, last_error: 'parser_drift' }))) return;
+        await releaseWorker(tabId, fence);
         await event('parser_drift', { job_key: job.job_key, card_count: response.cardCount || 0 });
         return;
       }
       const hits = response.selectorHits || {};
       const driftSignals = Object.entries(hits).filter(([, index]) => Number(index) > 0);
       if (driftSignals.length) await event('selector_fallback', { job_key: job.job_key, ...Object.fromEntries(driftSignals) });
-      const saved = await saveStepRecords(job, response.records || [], settings, collected);
+      const saved = await saveStepRecords(job, response.records || [], settings, collected, fence);
       collected = saved.collected;
+      if (saved.fenced) return;
+      if (saved.capReached) {
+        await event('daily_cap', { cap: MTK.GUARD_DEFAULTS.dailyLeadCap, in_run: true });
+        await stop('daily_cap', fence);
+        return;
+      }
       // Panel reads use the just-extracted card indexes — they are only valid before
       // the next scroll, which is why the scroll happens at the end of the iteration.
-      const panels = await enrichStepPanels(tabId, job, saved.records);
+      const panels = await enrichStepPanels(tabId, job, saved.records, fence);
       if (panels === null) return; // a block paused the job during enrichment
       panelStreak += panels;
       for (const entry of saved.records) {
-        const enriched = await enrichWebsite(entry.record, tabId, job);
+        if (!(await mayAct(tabId, fence))) return;
+        const enriched = await enrichWebsite(entry.record, tabId, job, fence);
         entry.record = enriched;
         entry.record = await scoreLead(enriched);
-        await MTK.Store.saveLead(entry.record);
+        if (!(await commitLead(entry.record, fence))) return;
       }
       steps += 1;
-      await MTK.Store.saveCheckpoint(job.job_key, { page: steps, index: Number(response.cardCount || 0) });
+      if (!(await stillCurrent(fence))) return;
+      if (!(await MTK.Store.saveCheckpointIfOwner(fence, { page: steps, index: Number(response.cardCount || 0) }))) return;
       const target = Number(job.target || 60);
       if (response.noResults || collected >= target || response.reachedEnd) {
-        await finishFeedJob(tabId, job, collected, startedCollected, steps, collected >= target ? 'target_reached' : (response.noResults ? 'no_results' : 'end_of_list'));
+        await finishFeedJob(tabId, job, collected, startedCollected, steps, collected >= target ? 'target_reached' : (response.noResults ? 'no_results' : 'end_of_list'), fence);
         return;
       }
-      if (!(await isRunning())) return;
+      if (!(await mayAct(tabId, fence))) return;
       // Eclair pacing: track opened panels across steps; after every 25-40 of them
       // the next gap grows by a 60-120s breather and the threshold re-rolls. The
       // breather is served by the scheduler, not a sleep, so the worker idles cleanly.
       const pacing = typeof MTK.pacingDecision === 'function' ? MTK.pacingDecision(panelStreak, panelLimit) : null;
       if (pacing?.cooldown) await event('pacing_cooldown', { job_key: job.job_key, panels: panelStreak, ms: pacing.cooldownMs });
+      if (!(await mayAct(tabId, fence))) return;
       const scroll = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'FEED_SCROLL' }));
+      if (!(await stillCurrent(fence))) return;
       if (scroll.blocked) {
         const local = await chromeApi.storage.local.get(['guard']);
-        await blockDetected(tabId, job, local.guard || {}, { kind: scroll.kind || 'captcha' });
+        await blockDetected(tabId, job, local.guard || {}, { kind: scroll.kind || 'captcha', fence });
         return;
       }
       if (!scroll.feedReady) throw new Error('feed_missing');
       if (scroll.reachedEnd) {
-        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'end_of_list');
+        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'end_of_list', fence);
         return;
       }
       // Three settled scrolls with no new cards and no height change mean Maps is
@@ -682,22 +822,26 @@ if (typeof importScripts === 'function') importScripts(
       if (height > 0 && !settled) lastHeight = height;
       stable = settled ? stable + 1 : 0;
       if (stable >= 3) {
-        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'feed_settled');
+        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'feed_settled', fence);
         return;
       }
       if (steps >= FEED_STEP_LIMIT) {
-        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'step_limit');
+        await finishFeedJob(tabId, job, collected, startedCollected, steps, 'step_limit', fence);
         return;
       }
       // Persist progress so a worker restart resumes from honest state.
-      await MTK.Store.updateJob(job.job_key, { collected, page: steps, status: 'running', panel_streak: pacing ? pacing.streak : panelStreak, panel_streak_limit: pacing?.cooldown && typeof MTK.newPanelLimit === 'function' ? MTK.newPanelLimit() : panelLimit });
+      const nextActionAt = pacing?.cooldown ? Date.now() + pacing.gapMs : 0;
+      if (!(await updateOwned(fence, { page: steps, feed_steps: steps, next_action_at: nextActionAt,
+        lease_expires_at: Math.max(Date.now(), nextActionAt) + 120_000,
+        panel_streak: pacing ? pacing.streak : panelStreak,
+        panel_streak_limit: pacing?.cooldown && typeof MTK.newPanelLimit === 'function' ? MTK.newPanelLimit() : panelLimit }))) return;
       if (pacing?.cooldown) {
-        const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
-        await chromeApi.storage.local.set({ workers: workers.map((worker) => worker.tabId === tabId ? { ...worker, nextActionAt: Date.now() + (pacing.gapMs || 0), nextPage: steps } : worker) });
+        await mutateWorkers((workers) => workers.map((worker) => worker.tabId === tabId && worker.owner === fence.owner
+          ? { ...worker, nextActionAt, nextPage: steps } : worker));
         scheduleDrive(pacing.gapMs || 0);
         return;
       }
-      await abortableSleep(typeof MTK.randomGap === 'function' ? MTK.randomGap() : 5000);
+      await abortableSleep(typeof MTK.randomGap === 'function' ? MTK.randomGap() : 5000, 400, fence);
     }
   }
   async function scanTab(tabId, job) {
@@ -705,44 +849,71 @@ if (typeof importScripts === 'function') importScripts(
     // Persisted scanning is diagnostic only and cannot lock a restarted worker.
     if (restoring || activeScans.has(tabId)) return;
     activeScans.add(tabId);
+    let fence = null;
     try {
+      await bootReady;
       const currentWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
       const currentWorker = currentWorkers.find((worker) => worker.tabId === tabId);
       if (currentWorker?.scanning && currentWorker.scanOwner !== ownerPrefix) {
         await event('stale_scan_recovered', { job_key: job.job_key, previous_owner: String(currentWorker.scanOwner || 'unknown') });
       }
-      if (currentWorker) await chromeApi.storage.local.set({ workers: currentWorkers.map((worker) => worker.tabId === tabId
-        ? { ...worker, scanning: true, scanOwner: ownerPrefix, scanStartedAt: Date.now() } : worker) });
+      if (!currentWorker) return;
+      const runId = await ensureRun();
+      if (!runId || (currentWorker.runId && currentWorker.runId !== runId)) return;
+      const owner = String(currentWorker.owner || job.lease_owner || `${ownerPrefix}-${++ownerSequence}`);
+      const attached = await MTK.Store.attachJobToRun(job.job_key, owner, runId, tabId);
+      if (!attached) return;
+      fence = { runId, owner, jobKey: job.job_key, tabId };
+      if (!(await stillCurrent(fence))) return;
+      if (Math.max(Number(currentWorker.nextActionAt || 0), Number(attached.next_action_at || 0)) > Date.now()) return;
+      await mutateWorkers((workers) => workers.map((worker) => worker.tabId === tabId && worker.job_key === job.job_key
+        ? { ...worker, owner, runId, scanning: true, scanOwner: ownerPrefix, scanStartedAt: Date.now() } : worker));
       // The whole feed scan runs inside collectFeed: extract → save → panels → scroll,
       // one service-worker-driven iteration at a time (Eclair's MAPS_STEP discipline).
-      await collectFeed(tabId, job);
+      await collectFeed(tabId, attached, fence);
     } catch (error) {
+      if (!fence || !(await stillCurrent(fence))) return;
       try {
+        if (!(await mayAct(tabId, fence))) return;
         await chromeApi.scripting.executeScript({ target: { tabId }, files: ['shared.js', 'lib/normalize.js', 'lib/selectors.js', 'lib/parse-card.js', 'lib/guard.js', 'lib/parse-panel.js', 'content.js'] });
-        await collectFeed(tabId, job);
+        if (!(await stillCurrent(fence))) return;
+        await collectFeed(tabId, await getJob(job.job_key), fence);
       } catch (retryError) {
-        await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: retryError.message });
-        await chromeApi.tabs.remove(tabId).catch(() => {});
-        await chromeApi.storage.local.set({ workers: ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.tabId !== tabId) });
+        if (!(await updateOwned(fence, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: retryError.message }))) return;
+        await releaseWorker(tabId, fence, true);
         await event('content_unavailable', { job_key: job.job_key, reason: retryError.message });
       }
     } finally {
       try {
-        const latestWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
-        if (latestWorkers.some((worker) => worker.tabId === tabId)) {
-          await chromeApi.storage.local.set({ workers: latestWorkers.map((worker) => worker.tabId === tabId ? { ...worker, scanning: false } : worker) });
-        }
+        if (fence) await mutateWorkers((workers) => workers.map((worker) =>
+          worker.tabId === tabId && worker.owner === fence.owner && worker.runId === fence.runId
+            ? { ...worker, scanning: false } : worker));
       } finally { activeScans.delete(tabId); }
     }
   }
   function drive() {
     if (restoring) return Promise.resolve();
+    if (driveInFlight) { driveAgain = true; return driveInFlight; }
     activeDrives += 1;
-    return driveOnce().finally(() => { activeDrives -= 1; });
+    driveInFlight = (async () => {
+      await bootReady;
+      let passes = 0;
+      do {
+        driveAgain = false;
+        await driveOnce();
+      } while (driveAgain && ++passes < 2 && !restoring);
+    })().finally(() => {
+      activeDrives -= 1;
+      driveInFlight = null;
+      if (driveAgain && !restoring) scheduleDrive(0);
+    });
+    return driveInFlight;
   }
   async function driveOnce() {
     const current = await state();
     if (!current.running) return;
+    const runId = await ensureRun();
+    if (!runId) return;
     const local = await chromeApi.storage.local.get(['guard', 'stats', 'workers']);
     let guard = local.guard || {};
     const todayKey = dailyKey();
@@ -751,10 +922,11 @@ if (typeof importScripts === 'function') importScripts(
       await chromeApi.storage.local.set({ guard });
     }
     if (Number(guard.cooldownUntil || 0) > Date.now() || guard.stopForDay || guard.requiresHuman) return;
-    const daily = local.stats?.daily || {};
+    const durableStats = await MTK.Store.getStats();
+    const daily = durableStats?.daily || local.stats?.daily || {};
     const today = daily.date === dailyKey() ? daily : { date: dailyKey(), leads: 0 };
     if (Number(today.leads || 0) >= MTK.GUARD_DEFAULTS.dailyLeadCap) {
-      await chromeApi.storage.local.set({ running: false });
+      await stop('daily_cap', { runId });
       await event('daily_cap', { cap: MTK.GUARD_DEFAULTS.dailyLeadCap });
       return;
     }
@@ -773,35 +945,64 @@ if (typeof importScripts === 'function') importScripts(
     if (settingsLocal.quiet === true) await chromeApi.storage.local.set({ quiet: false });
     const workers = local.workers || [];
     for (const worker of workers) {
-      const jobs = await MTK.Store.getAll('jobs');
-      const job = jobs.find((entry) => entry.job_key === worker.job_key);
-      if (!job) continue;
+      if ((await chromeApi.storage.local.get(['run', 'running'])).run?.id !== runId) return;
+      const job = await getJob(worker.job_key);
+      const fence = { runId, owner: worker.owner, jobKey: worker.job_key, tabId: worker.tabId };
+      if (!job || (worker.runId && worker.runId !== runId)) { await releaseWorker(worker.tabId, fence); continue; }
       try {
+        const attached = await MTK.Store.attachJobToRun(job.job_key, worker.owner, runId, worker.tabId);
+        if (!attached) {
+          const released = await MTK.Store.updateJobIfOwner(job.job_key, worker.owner, {
+            status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: 'lease_lost' });
+          await releaseWorker(worker.tabId, fence, Boolean(released));
+          await event('stale_worker_dropped', { job_key: job.job_key });
+          continue;
+        }
         const tab = await withTabRetry(() => chromeApi.tabs.get(worker.tabId));
-        if (tab.discarded) await chromeApi.tabs.update(worker.tabId, { url: tab.url, active: false });
-        await MTK.Store.updateJob(job.job_key, { heartbeat_at: Date.now(), lease_expires_at: Date.now() + 120_000, lease_owner: worker.owner });
+        if (!(await stillCurrent(fence))) continue;
+        if (tab.discarded) {
+          if (await mayAct(worker.tabId, fence)) await chromeApi.tabs.update(worker.tabId, { url: tab.url, active: false });
+          continue;
+        }
         // A scheduled breather (panel-streak pacing) is served by the clock, not a
         // sleep: the worker stays parked until nextActionAt, then scans again.
-        if (worker.nextActionAt && worker.nextActionAt > Date.now()) continue;
-        await scanTab(worker.tabId, job);
+        if (Math.max(Number(worker.nextActionAt || 0), Number(attached.next_action_at || 0)) > Date.now()) continue;
+        if (tab.status === 'complete') launchScan(worker.tabId, attached);
       } catch (error) {
-        await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: error.message || 'tab_unavailable' });
-        await chromeApi.tabs.remove(worker.tabId).catch(() => {});
-        const currentWorkers = (await chromeApi.storage.local.get(['workers'])).workers || [];
-        await chromeApi.storage.local.set({ workers: currentWorkers.filter((entry) => entry.tabId !== worker.tabId) });
+        const requeued = await MTK.Store.updateJobIfOwner(job.job_key, worker.owner,
+          { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: error.message || 'tab_unavailable' });
+        await releaseWorker(worker.tabId, fence, Boolean(requeued));
         await event('tab_reaped', { job_key: worker.job_key, reason: error.message || 'tab_unavailable' });
       }
     }
-    const refreshed = (await chromeApi.storage.local.get(['workers'])).workers || [];
-    while (refreshed.length < MTK.GUARD_DEFAULTS.maxTabs) {
+    let created = 0;
+    while (created < MTK.GUARD_DEFAULTS.maxTabs) {
+      const latest = await chromeApi.storage.local.get(['run', 'running', 'workers']);
+      if (!latest.running || latest.run?.id !== runId || (latest.workers || []).length >= MTK.GUARD_DEFAULTS.maxTabs) break;
       const owner = `${ownerPrefix}-${++ownerSequence}`;
-      const job = await MTK.Store.claimNextJob(owner);
+      const job = await MTK.Store.claimNextJob(owner, Date.now(), runId);
       if (!job) break;
-      const tab = await chromeApi.tabs.create({ url: searchUrl(job), active: false });
-      job.active_tab_id = tab.id;
-      await MTK.Store.updateJob(job.job_key, { active_tab_id: tab.id });
-      refreshed.push({ tabId: tab.id, job_key: job.job_key, owner, nextActionAt: 0 });
-      await chromeApi.storage.local.set({ workers: refreshed });
+      let tab;
+      try {
+        tab = await chromeApi.tabs.create({ url: searchUrl(job), active: false });
+        const attached = await MTK.Store.updateJobIfOwner(job.job_key, owner, { active_tab_id: tab.id }, runId);
+        if (!attached) { await chromeApi.tabs.remove(tab.id).catch(() => {}); break; }
+        const registered = await stateWrite(async () => {
+          const local = await chromeApi.storage.local.get(['run', 'running', 'workers']);
+          if (!local.running || local.run?.id !== runId) return false;
+          await chromeApi.storage.local.set({ workers: [...(local.workers || []),
+            { tabId: tab.id, job_key: job.job_key, owner, runId, nextActionAt: Number(job.next_action_at || 0) }] });
+          return true;
+        });
+        if (!registered) { await chromeApi.tabs.remove(tab.id).catch(() => {}); break; }
+        created += 1;
+      } catch (error) {
+        await MTK.Store.updateJobIfOwner(job.job_key, owner, { status: 'queued', lease_owner: '', lease_expires_at: 0,
+          active_tab_id: null, last_error: error.message }, runId);
+        if (tab) await chromeApi.tabs.remove(tab.id).catch(() => {});
+        await event('tab_create_failed', { job_key: job.job_key, reason: error.message });
+        break;
+      }
     }
   }
   async function handleMessage(message, sender, sendResponse) {
@@ -814,6 +1015,7 @@ if (typeof importScripts === 'function') importScripts(
       if (message.type === 'PING_CONTENT') return sendResponse({ ok: true, alive: true });
       if (message.type === 'GET_STATE') {
         const stored = await chromeApi.storage.local.get(['running', 'stats', 'settings', 'guard', 'workers', 'quiet']);
+        if (typeof MTK.Store.getStats === 'function') stored.stats = (await MTK.Store.getStats()) || stored.stats;
         // Poll path stays O(log n): index counts and a reverse-cursor tail of events —
         // never getAll on the whole leads/events stores.
         const [leadCount, phoneCount, websiteCount, emailCount, jobs, events, challengeLog, outbox] = await Promise.all([
@@ -829,27 +1031,36 @@ if (typeof importScripts === 'function') importScripts(
         return sendResponse({ ok: true, ...stored, counts: { leads: leadCount, jobs: jobs.length, queued: jobs.filter((job) => job.status === 'queued').length, phones: phoneCount, websites: websiteCount, emails: emailCount }, outbox, jobs: jobs.slice(0, 100).map(({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error }) => ({ job_key, keyword, city, cc, status, collected, target, page, attempts, last_error })), challenge: stored.guard?.challenge || null, challengeLog: challengeLog.slice(-30), events });
       }
       if (message.type === 'CANCEL_JOB') {
+        await bootReady;
         if (!message.jobKey) return sendResponse({ ok: false, error: 'missing_job_key' });
+        return sendResponse(await control(async () => {
         const jobKey = String(message.jobKey);
-        const jobs = await MTK.Store.getAll('jobs');
-        const tabId = Number(jobs.find((entry) => entry.job_key === jobKey)?.active_tab_id || 0);
-        const updated = await MTK.Store.updateJob(jobKey, { status: 'cancelled', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: 'cancelled_by_user' });
-        if (tabId) {
-          await withTabRetry(() => chromeApi.tabs.remove(tabId)).catch(() => {});
-          const local = await chromeApi.storage.local.get(['workers']);
-          await chromeApi.storage.local.set({ workers: (local.workers || []).filter((worker) => worker.job_key !== jobKey) });
-        }
+        const job = await getJob(jobKey);
+        const tabId = Number(job?.active_tab_id || 0);
+        const workers = ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.job_key === jobKey);
+        const updated = await MTK.Store.updateJob(jobKey, { status: 'cancelled', run_id: '', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: 'cancelled_by_user' });
+        for (const worker of workers) await releaseWorker(worker.tabId, { jobKey, owner: worker.owner, runId: worker.runId }, true);
+        if (tabId && !workers.some((worker) => worker.tabId === tabId)) await chromeApi.tabs.remove(tabId).catch(() => {});
         await event('job_cancelled', { job_key: jobKey });
-        return sendResponse({ ok: Boolean(updated) });
+        return { ok: Boolean(updated) };
+        }));
       }
       if (message.type === 'RETRY_JOB') {
+        await bootReady;
         if (!message.jobKey) return sendResponse({ ok: false, error: 'missing_job_key' });
-        const updated = await MTK.Store.updateJob(String(message.jobKey), { status: 'queued', attempts: 0, lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
+        const updated = await control(async () => {
+          const jobKey = String(message.jobKey);
+          const workers = ((await chromeApi.storage.local.get(['workers'])).workers || []).filter((worker) => worker.job_key === jobKey);
+          const value = await MTK.Store.updateJob(jobKey, { status: 'queued', run_id: '', attempts: 0, lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
+          for (const worker of workers) await releaseWorker(worker.tabId, { jobKey, owner: worker.owner, runId: worker.runId }, true);
+          return value;
+        });
         await event('job_retried', { job_key: String(message.jobKey) });
         if (updated) await drive();
         return sendResponse({ ok: Boolean(updated) });
       }
       if (message.type === 'ADD_JOBS') {
+        await bootReady;
         const existing = new Set((await MTK.Store.getAll('jobs')).map((job) => job.job_key));
         let added = 0;
         for (const job of message.jobs || []) {
@@ -956,47 +1167,105 @@ if (typeof importScripts === 'function') importScripts(
   });
   chromeApi.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status !== 'complete' || !/^https:\/\/(www\.)?google\.com\//.test(tab.url || '')) return;
-    void chromeApi.storage.local.get(['workers']).then(async ({ workers = [] }) => {
+    return bootReady.then(() => chromeApi.storage.local.get(['workers'])).then(async ({ workers = [] }) => {
       const worker = workers.find((entry) => entry.tabId === tabId);
       if (!worker) return;
-      const job = (await MTK.Store.getAll('jobs')).find((entry) => entry.job_key === worker.job_key);
-      if (job) await scanTab(tabId, job);
-    });
+      const job = await getJob(worker.job_key);
+      if (job) launchScan(tabId, job);
+    }).catch((error) => event('tab_update_failed', { reason: error.message }));
   });
   chromeApi.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === ALARM_NAME) { void drive(); void drainOutbox({}); }
-    if (alarm.name === 'mtk-collector-daily-backup') void dailyBackup();
+    if (alarm.name === ALARM_NAME) return Promise.all([
+      drive().catch((error) => event('drive_failed', { reason: error.message })),
+      drainOutbox({}).catch((error) => event('sync_failed', { reason: error.message }))
+    ]);
+    if (alarm.name === 'mtk-collector-daily-backup') return dailyBackup().catch((error) => event('backup_failed', { reason: error.message }));
   });
   chromeApi.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
-    void chromeApi.storage.local.get(['workers']).then(async ({ workers = [] }) => {
+    return bootReady.then(() => chromeApi.storage.local.get(['workers'])).then(async ({ workers = [] }) => {
       const worker = workers.find((entry) => entry.tabId === removedTabId);
       if (!worker) return;
-      await chromeApi.storage.local.set({ workers: workers.map((entry) => entry.tabId === removedTabId ? { ...entry, tabId: addedTabId } : entry) });
-      const job = (await MTK.Store.getAll('jobs')).find((entry) => entry.job_key === worker.job_key);
-      if (job) await MTK.Store.updateJob(job.job_key, { active_tab_id: addedTabId });
-    });
+      const moved = await MTK.Store.updateJobIfOwner(worker.job_key, worker.owner, { active_tab_id: addedTabId }, worker.runId || '');
+      if (!moved) return;
+      await mutateWorkers((latest) => latest.map((entry) => entry.tabId === removedTabId && entry.owner === worker.owner
+        ? { ...entry, tabId: addedTabId, scanning: false } : entry));
+    }).catch((error) => event('tab_replace_failed', { reason: error.message }));
   });
   chromeApi.tabs.onRemoved.addListener((tabId) => {
-    void chromeApi.storage.local.get(['workers']).then(async ({ workers = [] }) => {
+    return bootReady.then(() => chromeApi.storage.local.get(['workers'])).then(async ({ workers = [] }) => {
       const worker = workers.find((entry) => entry.tabId === tabId);
       if (!worker) return;
-      await chromeApi.storage.local.set({ workers: workers.filter((entry) => entry.tabId !== tabId) });
-      const jobs = await MTK.Store.getAll('jobs');
-      const job = jobs.find((entry) => entry.job_key === worker.job_key);
-      if (job?.status === 'running') await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: 'tab_closed' });
-    });
+      const job = await getJob(worker.job_key);
+      if (!job?.active_tab_id || job.active_tab_id === tabId) {
+        await MTK.Store.updateJobIfOwner(worker.job_key, worker.owner, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: 'tab_closed' });
+      }
+      await releaseWorker(tabId, { jobKey: worker.job_key, owner: worker.owner, runId: worker.runId });
+    }).catch((error) => event('tab_remove_failed', { reason: error.message }));
   });
+  async function reconcileAfterRestart() {
+    const local = await chromeApi.storage.local.get(['workers', 'running', 'run']);
+    const workers = local.workers || [];
+    const jobs = await MTK.Store.getAll('jobs');
+    const runId = local.running ? await control(ensureRunUnlocked) : '';
+    const alive = [];
+    const reapAfterBoot = new Set();
+    for (const worker of workers) {
+      const job = jobs.find((entry) => entry.job_key === worker.job_key);
+      const tab = await chromeApi.tabs.get(worker.tabId).catch(() => null);
+      const validTab = tab && /^https:\/\/(www\.)?google\.com\//.test(tab.url || '');
+      const owner = worker.owner || job?.lease_owner || `${ownerPrefix}-${++ownerSequence}`;
+      if (runId && validTab && alive.length < MTK.GUARD_DEFAULTS.maxTabs
+        && job?.status === 'running' && (!job.lease_owner || job.lease_owner === owner)) {
+        const attached = await MTK.Store.attachJobToRun(job.job_key, owner, runId, worker.tabId);
+        if (attached) {
+          if (worker.scanning) await event('stale_scan_recovered', { job_key: job.job_key, previous_owner: worker.scanOwner || 'unknown' });
+          alive.push({ ...worker, owner, runId, scanning: false,
+            nextActionAt: Math.max(Number(worker.nextActionAt || 0), Number(job.next_action_at || 0)) });
+          continue;
+        }
+      }
+      const released = job && await MTK.Store.updateJobIfOwner(job.job_key, owner, { status: 'queued', lease_owner: '',
+        lease_expires_at: 0, active_tab_id: null, last_error: 'reconciled_after_restart' });
+      if (validTab && (released || !job || job.status === 'cancelled')) reapAfterBoot.add(worker.tabId);
+      await event('worker_reconciled', { job_key: worker.job_key, tab_alive: Boolean(tab) });
+    }
+    const owners = new Set(alive.map((worker) => `${worker.job_key}|${worker.owner}`));
+    for (const listed of jobs.filter((job) => job.status === 'running')) {
+      const job = await getJob(listed.job_key);
+      if (!job || job.status !== 'running' || owners.has(`${job.job_key}|${job.lease_owner}`)
+        || Number(job.updated_at || 0) >= bootAt) continue;
+      const tabId = job.active_tab_id;
+      const released = await MTK.Store.updateJobIfOwner(job.job_key, job.lease_owner, { status: 'queued', lease_owner: '',
+        lease_expires_at: 0, active_tab_id: null, last_error: 'reconciled_after_restart' });
+      if (released && tabId) reapAfterBoot.add(tabId);
+      await event('job_reconciled', { job_key: job.job_key });
+    }
+    // Boot is a barrier: no scheduler/readiness mutation can race this reconciliation.
+    await mutateWorkers((latest) => [...alive, ...latest.filter((worker) => !workers.some((old) =>
+      old.tabId === worker.tabId && old.owner === worker.owner) && !alive.some((entry) => entry.tabId === worker.tabId))]);
+    // Tab events themselves wait for bootReady; defer removal to avoid a boot/event cycle.
+    for (const tabId of reapAfterBoot) void bootReady.then(async () => {
+      const latest = (await chromeApi.storage.local.get(['workers'])).workers || [];
+      if (!latest.some((worker) => worker.tabId === tabId)) await chromeApi.tabs.remove(tabId).catch(() => {});
+    }).catch((error) => event('orphan_reap_failed', { reason: error.message }));
+  }
   async function initialize() {
     await chromeApi.alarms.create(ALARM_NAME, { periodInMinutes: 0.5 });
     await chromeApi.alarms.create('mtk-collector-daily-backup', { periodInMinutes: 1440 });
+    if (!reconciled) {
+      reconciled = true;
+      try { await reconcileAfterRestart(); } catch (error) { reconciled = false; throw error; }
+    }
     await chromeApi.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
     // A service worker may have died while a challenge was open: restart the watcher so
     // the solve is still detected once the human finishes in the tab.
     const guard = (await chromeApi.storage.local.get(['guard'])).guard || {};
     if (guard.requiresHuman && guard.challenge?.tabId && !guard.challenge.solvedAt) startChallengeWatch(Number(guard.challenge.tabId), guard.challenge.jobKey || '');
-    await dailyBackup();
+    // Backups are not a readiness barrier; Stop and recovery must not wait on a download.
+    void dailyBackup().catch((error) => event('backup_failed', { reason: error.message }));
   }
-  chromeApi.runtime.onInstalled.addListener(() => void initialize());
-  chromeApi.runtime.onStartup.addListener(() => void initialize());
-  void initialize();
+  chromeApi.runtime.onInstalled.addListener(() => bootReady.catch(() => {}).then(initialize));
+  chromeApi.runtime.onStartup.addListener(() => bootReady.catch(() => {}).then(initialize));
+  bootReady = initialize();
+  void bootReady.catch((error) => event('initialization_failed', { reason: error.message }));
 })();
