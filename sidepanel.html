@@ -10,51 +10,51 @@
 </head>
 <body>
   <main>
-    <header><h1>MTK Collector</h1><p>Local, browser-only business collection · v1.3.0</p>
-      <div class="appearance" aria-label="Appearance">
-        <label>Appearance <select data-theme-choice><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
-        <label>Accent <select data-accent-choice><option value="teal">Teal</option><option value="blue">Blue</option><option value="violet">Violet</option></select></label>
+    <header class="top">
+      <div>
+        <h1>MTK Collector</h1>
+        <p class="muted"><span id="status" role="status" class="pill">Ready</span> <span id="counts">0 leads</span></p>
+      </div>
+      <div class="icons">
+        <button id="open-dashboard" type="button" class="ghost icon" title="Open dashboard" aria-label="Open dashboard">▦</button>
+        <button id="open-settings" type="button" class="ghost icon" title="Settings" aria-label="Settings">⚙</button>
       </div>
     </header>
-    <section aria-labelledby="status-heading">
-      <h2 id="status-heading">Status</h2><p id="status" role="status">Ready</p>
-      <div class="actions"><button id="start" type="button">Start</button><button id="stop" type="button" disabled>Stop</button><button id="open-dashboard" type="button" class="ghost">Open dashboard</button></div>
+
+    <section aria-labelledby="find-heading">
+      <h2 id="find-heading">Find businesses</h2>
+      <label for="query">What and where</label>
+      <input id="query" maxlength="140" placeholder="dentists in Lahore" autocomplete="off">
+      <div id="presets" class="presets" aria-label="Quick picks"></div>
+      <div class="row">
+        <label>How many per search <select id="target"><option value="30">30</option><option value="60" selected>60</option><option value="100">100</option><option value="200">200</option></select></label>
+        <label>Tabs at once <select id="tabs"><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option></select></label>
+      </div>
+      <label class="checkbox"><input id="related" type="checkbox" checked> Also search similar names</label>
+      <div class="actions">
+        <button id="start" type="button" class="big">Start</button>
+        <button id="stop" type="button" class="danger" disabled>Stop</button>
+      </div>
+      <p id="queue-status" class="muted" aria-live="polite"></p>
     </section>
-    <section aria-labelledby="jobs-heading"><h2 id="jobs-heading">Job queue</h2><div id="jobs" class="jobs"><p class="muted">No jobs yet.</p></div></section>
-    <section aria-labelledby="queue-heading">
-      <h2 id="queue-heading">Add a collection job</h2>
-      <label>Campaign <select id="campaign"></select></label>
-      <p id="campaign-note" class="muted" hidden></p>
-      <p class="muted" id="presets-label">Presets — click to prefill:</p>
-      <div id="presets" class="presets" aria-labelledby="presets-label"></div>
-      <label>Keyword <input id="keyword" maxlength="100" placeholder="pharmacy"></label>
-      <label>Manual query source <select id="job-source"><option value="maps">Google Maps</option><option value="google_search">Organic Search (requires opt-in; review-first)</option></select></label>
-      <label>Country <select id="country"></select></label>
-      <label>City <select id="city"></select></label>
-      <label>Target <input id="target" type="number" min="1" max="300" value="60"></label>
-      <button id="add-job" type="button">Add to queue</button>
-      <p id="queue-status" aria-live="polite"></p>
+
+    <section aria-labelledby="live-heading">
+      <h2 id="live-heading">Live</h2>
+      <p id="guard" class="muted"></p>
+      <div id="challenge" class="alert" role="alert" hidden>
+        <p id="challenge-banner"></p>
+        <div class="actions"><button id="go-to-block" type="button">Open the tab</button><button id="resume-block" type="button" class="ghost" disabled>I solved it, resume</button></div>
+      </div>
+      <div id="jobs" class="jobs" tabindex="0"><p class="muted">Nothing running yet. Type a search above and press Start.</p></div>
     </section>
-    <section aria-labelledby="suggest-heading">
-      <h2 id="suggest-heading">Suggest searches</h2>
-      <p class="muted">Reviewed offering packs, suggested locally and deterministically — not AI. Edit the chips before confirming.</p>
-      <label>Offering <select id="suggest-offering"></select></label>
-      <label>Depth <select id="suggest-mode"><option value="discover">Discover — primary categories only</option><option value="balanced" selected>Balanced — add related categories</option><option value="deep">Deep — every reviewed category</option></select></label>
-      <p class="muted">Uses the country and city chosen above.</p>
-      <button id="suggest-searches" type="button">Suggest searches</button>
-      <div id="suggest-chips" class="presets"></div>
-      <p id="suggest-notes" class="muted" aria-live="polite"></p>
-      <div class="actions"><button id="confirm-campaign" type="button" hidden>Confirm campaign</button></div>
+
+    <section aria-labelledby="latest-heading">
+      <h2 id="latest-heading">Latest leads</h2>
+      <ul id="latest" class="latest"><li class="muted">Leads appear here as they are found.</li></ul>
+      <div class="actions"><button id="export-csv" type="button" class="ghost">Export CSV</button><button id="open-dashboard-2" type="button" class="ghost">See all</button></div>
+      <p id="export-status" class="muted" aria-live="polite"></p>
+      <p id="crm-line" class="muted"></p>
     </section>
-    <section aria-labelledby="counts-heading"><h2 id="counts-heading">Collection</h2><p id="counts">0 leads · 0 queued</p><p id="guard"></p><p id="challenge-banner" role="alert" hidden></p><div class="actions"><button id="resume-block" type="button" disabled>I resolved the block — resume</button><button id="go-to-block" type="button" hidden>Go to the blocked tab</button></div></section>
-    <section aria-labelledby="website-heading"><h2 id="website-heading">Optional website enrichment</h2><p>Only fetches a business’s own HTTPS website. Never visits social networks. Respects robots.txt and limits each site to three pages.</p><button id="enable-websites" type="button">Enable website enrichment</button><p id="website-status" aria-live="polite">Off</p></section>
-    <section aria-labelledby="sources-heading"><h2 id="sources-heading">Optional sources</h2><p>Google Maps is the default source. Organic web search is off unless you enable it: search rows are staged with snippet evidence only, always wait for your review, and are never sent to the CRM automatically.</p><label class="checkbox"><input id="source-google-search" type="checkbox"> Google organic search (review-first staging)</label><p id="sources-status" aria-live="polite"></p></section>
-    <section aria-labelledby="export-heading"><h2 id="export-heading">Export and restore</h2><div class="actions"><button id="export-csv" type="button">Export CRM CSV</button><button id="export-json" type="button">Download backup</button></div><label class="checkbox"><input id="include-unverified" type="checkbox"> Include phone-confirmed unverified leads (card-only, human review in the CRM)</label><label>Restore JSON backup <input id="restore-file" type="file" accept="application/json,.json"></label><p id="export-status" aria-live="polite"></p></section>
-    <section aria-labelledby="crm-heading"><h2 id="crm-heading">Send to CRM</h2><p class="muted">mtkcodex Raw leads via your personal capture token (Admin → Raw leads → Capture tokens). Nothing is sent anywhere else, and WhatsApp sending stays in the CRM.</p><label>CRM address <input id="crm-url" placeholder="https://crm.mtkcodex.tech"></label><label>Capture token <input id="crm-token" type="password" autocomplete="off" placeholder="mtkc_…"></label><div class="actions"><button id="crm-save" type="button">Save connection</button><button id="crm-test" type="button" class="ghost">Test</button><button id="crm-sync" type="button">Sync all leads now</button></div><p id="crm-status" aria-live="polite">Not connected.</p></section>
-    <section aria-labelledby="dnc-heading"><h2 id="dnc-heading">Do-not-contact list</h2><p>Imported locally and applied to CSV export. One email, phone, or business name per line.</p><label>Import list <input id="dnc-file" type="file" accept="text/plain,.txt"></label><p id="dnc-status" aria-live="polite"></p></section>
-    <section aria-labelledby="profile-heading"><h2 id="profile-heading">Before starting</h2><p>Use a separate Chrome profile not signed in to Google. If a CAPTCHA, consent wall, or unusual-traffic page appears, collection pauses; resolve it yourself. Do not retry around the block.</p><label>Collection runs from <select id="from-country"></select></label><p class="muted">Recorded on every lead as collected_from_country for provenance.</p></section>
-    <section aria-labelledby="hours-heading"><h2 id="hours-heading">Collection window</h2><p>Optional quiet hours: when enabled, collection only runs inside the local time window below.</p><label class="checkbox"><input id="active-hours-enabled" type="checkbox"> Limit collection to these hours</label><div class="time-range"><label>From <input id="active-start" type="time" value="09:00"></label><label>To <input id="active-end" type="time" value="21:00"></label></div><p id="hours-status" aria-live="polite"></p></section>
-    <section><h2>Approved lists</h2><p><a href="imports.html" target="_blank" rel="noopener">Review and import an approved CSV list</a></p></section>
   </main>
   <script src="lib/normalize.js"></script>
   <script src="lib/queue.js"></script>

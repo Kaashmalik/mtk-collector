@@ -36,3 +36,28 @@ label.preset { margin: 0; }
 .chip { display: inline-block; padding: 2px 8px; border-radius: 9px; font-size: 11px; background: var(--accent-soft); color: var(--accent); white-space: nowrap; }
 p, a { overflow-wrap: anywhere; }
 .presets label span { overflow-wrap: anywhere; }
+/* 1.3.0 three-card panel */
+header.top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+header.top h1 { margin-bottom: 4px; }
+header.top p { margin: 0; }
+.icons { display: flex; gap: 6px; }
+button.icon { min-height: 36px; min-width: 36px; padding: 4px 8px; font-size: 16px; line-height: 1; }
+.pill { display: inline-block; padding: 1px 9px; border-radius: 10px; font-size: 12px; font-weight: 600; background: var(--line); color: var(--text); }
+.pill[data-state='on'] { background: var(--accent-soft); color: var(--accent); }
+.pill[data-state='alert'] { background: var(--red); color: #fff; }
+.row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.row label { margin-bottom: 0; }
+button.big { flex: 1 1 auto; font-weight: 600; font-size: 15px; }
+button.danger { background: var(--red); color: #fff; }
+#query { font-size: 15px; }
+.alert { padding: 10px; margin-bottom: 8px; border: 1px solid var(--red); border-radius: 8px; }
+.alert p { color: var(--red); }
+.latest { list-style: none; margin: 0 0 8px; padding: 0; display: grid; gap: 6px; }
+.latest li { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; }
+.latest li.muted { display: block; border: 0; padding: 0; }
+.latest strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.latest .meta { grid-column: 1; color: var(--muted); font-size: 12px; }
+.latest .q { grid-column: 2; grid-row: 1 / span 2; align-self: center; font-size: 11px; padding: 1px 7px; border-radius: 9px; background: var(--line); }
+.latest .q.complete, .latest .q.good { background: var(--accent-soft); color: var(--accent); }
+.job.done, .job.partial { opacity: 0.8; }
+.settings section h2 { margin-bottom: 6px; }

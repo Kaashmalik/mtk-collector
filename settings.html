@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MTK Collector · Settings</title>
+  <link rel="stylesheet" href="theme.css">
+  <script src="theme.js"></script>
+  <link rel="stylesheet" href="sidepanel.css">
+  <style>main { max-width: 720px; margin: 0 auto; }</style>
+</head>
+<body class="settings">
+  <main>
+    <header><h1>Settings</h1><p class="muted">MTK Collector v1.3.0. Changes save on their own.</p></header>
+
+    <section aria-labelledby="crm-heading">
+      <h2 id="crm-heading">Send to CRM</h2>
+      <p class="muted">mtkcodex Raw leads via your personal capture token (Admin → Raw leads → Capture tokens). Nothing is sent anywhere else, and WhatsApp sending stays in the CRM.</p>
+      <label>CRM address <input id="crm-url" placeholder="https://crm.mtkcodex.tech"></label>
+      <label>Capture token <input id="crm-token" type="password" autocomplete="off" placeholder="mtkc_…"></label>
+      <div class="actions"><button id="crm-save" type="button">Save connection</button><button id="crm-test" type="button" class="ghost">Test</button><button id="crm-sync" type="button" class="ghost">Sync all leads now</button></div>
+      <p id="crm-status" aria-live="polite">Not connected.</p>
+    </section>
+
+    <section aria-labelledby="website-heading">
+      <h2 id="website-heading">Website details</h2>
+      <p class="muted">Optionally reads a business’s own HTTPS website for an email address. Never visits social networks, respects robots.txt and reads at most three pages per site.</p>
+      <button id="enable-websites" type="button">Turn on</button>
+      <p id="website-status" aria-live="polite">Off</p>
+    </section>
+
+    <section aria-labelledby="sources-heading">
+      <h2 id="sources-heading">Google web results</h2>
+      <p class="muted">When on, each Start also runs one Google web search for the same words. Those rows keep only the result snippet, always wait for your review, and never go to the CRM automatically.</p>
+      <label class="checkbox"><input id="source-google-search" type="checkbox"> Also collect Google web results (review-first)</label>
+      <p id="sources-status" aria-live="polite"></p>
+    </section>
+
+    <section aria-labelledby="hours-heading">
+      <h2 id="hours-heading">Collection hours</h2>
+      <label class="checkbox"><input id="active-hours-enabled" type="checkbox"> Only collect between these local times</label>
+      <div class="time-range"><label>From <input id="active-start" type="time" value="09:00"></label><label>To <input id="active-end" type="time" value="21:00"></label></div>
+      <p id="hours-status" aria-live="polite"></p>
+    </section>
+
+    <section aria-labelledby="export-heading">
+      <h2 id="export-heading">Export and backup</h2>
+      <div class="actions"><button id="export-csv" type="button">Export CRM CSV</button><button id="export-json" type="button" class="ghost">Download backup</button></div>
+      <label class="checkbox"><input id="include-unverified" type="checkbox"> Include leads whose details were not checked on their place page</label>
+      <label>Restore a backup <input id="restore-file" type="file" accept="application/json,.json"></label>
+      <p id="export-status" aria-live="polite"></p>
+    </section>
+
+    <section aria-labelledby="dnc-heading">
+      <h2 id="dnc-heading">Do-not-contact list</h2>
+      <p class="muted">One email, phone or business name per line. Applied to every export.</p>
+      <label>Import list <input id="dnc-file" type="file" accept="text/plain,.txt"></label>
+      <p id="dnc-status" aria-live="polite"></p>
+    </section>
+
+    <section aria-labelledby="profile-heading">
+      <h2 id="profile-heading">Safety and provenance</h2>
+      <p class="muted">Use a separate Chrome profile that is not signed in to Google. If Google shows a CAPTCHA or consent page, collection pauses and waits for you; it never tries to get around it.</p>
+      <label>Collection runs from <select id="from-country"></select></label>
+      <p class="muted">Detected from your timezone and recorded on every lead.</p>
+    </section>
+
+    <section aria-labelledby="look-heading">
+      <h2 id="look-heading">Appearance</h2>
+      <div class="appearance">
+        <label>Theme <select data-theme-choice><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+        <label>Accent <select data-accent-choice><option value="teal">Teal</option><option value="blue">Blue</option><option value="violet">Violet</option></select></label>
+      </div>
+    </section>
+
+    <section><h2>Approved lists</h2><p><a href="imports.html" target="_blank" rel="noopener">Review and import an approved CSV list</a></p></section>
+  </main>
+  <script src="settings.js"></script>
+</body>
+</html>

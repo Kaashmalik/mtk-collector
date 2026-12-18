@@ -1,6 +1,6 @@
 [
   "manifest.json", "background.js", "shared.js", "content.js",
-  "sidepanel.html", "sidepanel.js", "sidepanel.css",
+  "sidepanel.html", "sidepanel.js", "sidepanel.css", "settings.html", "settings.js",
   "dashboard.html", "dashboard.js", "dashboard.css",
   "imports.html", "imports.js", "theme.js", "theme.css", "offscreen.html", "offscreen.js",
   "config/campaigns.json", "config/catalog.json", "config/industries.json", "config/locations.json",

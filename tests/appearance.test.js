@@ -10,8 +10,11 @@ test('appearance preferences are allowlisted and default to system/teal', () => 
   assert.equal(MTKAppearance.normalize({ theme: 'url(evil)', accent: '#bad' }).accent, 'teal');
   assert.equal(MTKAppearance.normalize(null).theme, 'system');
 });
-test('dashboard, sidepanel and imports share appearance assets and accessible choices', () => {
-  for (const file of ['dashboard.html', 'sidepanel.html', 'imports.html']) {
+test('dashboard, settings and imports share appearance assets and accessible choices', () => {
+  const panel = fs.readFileSync(path.join(__dirname, '..', 'sidepanel.html'), 'utf8');
+  assert.match(panel, /theme\.css/);
+  assert.match(panel, /theme\.js/);
+  for (const file of ['dashboard.html', 'settings.html', 'imports.html']) {
     const html = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
     assert.match(html, /theme\.css/);
     assert.match(html, /theme\.js/);

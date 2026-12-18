@@ -130,3 +130,29 @@ test('a block seen on a place page pauses collection for a human', async () => {
   assert.equal(local.guard.challenge.kind, 'captcha');
   assert.notEqual(data.jobs[0].status, 'done', 'a blocked job is not reported as finished');
 });
+
+// The side panel's "Tabs at once" (1-3) caps how many searches run in parallel.
+for (const [chosen, expected] of [[1, 1], [3, 3], [9, 3]]) {
+  test(`maxTabs ${chosen} opens at most ${expected} search tab(s)`, async () => {
+    const { createIndexedDB } = require('./fake-indexeddb');
+    const core = ['lib/normalize.js', 'lib/phone-rules.js', 'lib/selectors.js', 'lib/parse-card.js',
+      'lib/dedupe.js', 'lib/queue.js', 'lib/guard.js', 'lib/parse-panel.js', 'lib/score.js', 'lib/export.js', 'lib/store.js', 'lib/sync.js'];
+    const fake = createChrome();
+    const { context: { MTK } } = loadSources([...core, 'background.js'], { fake, globals: { indexedDB: createIndexedDB(), fetch: async () => ({ json: async () => [] }) } });
+    MTK.panelWorthOpening = () => false;
+    for (const city of ['Lahore', 'Karachi', 'Multan', 'Quetta', 'Sialkot']) {
+      await MTK.Store.saveJob({ keyword: 'pharmacy', city, cc: 'PK', status: 'queued', target: 10, attempts: 0 });
+    }
+    let release;
+    const hold = new Promise((resolve) => { release = resolve; });
+    fake.chrome.tabs.sendMessage = async () => { await hold; return undefined; };
+    await fake.chrome.storage.local.set({ running: true, run: { id: 'run-test' }, settings: { maxTabs: chosen } });
+    await fake.chrome.alarms.onAlarm.emit({ name: 'mtk-collector-tick' });
+    await sleep(50);
+    const tabs = fake.state.tabs.size;
+    const handler = fake.chrome.runtime.onMessage.listeners()[0];
+    await new Promise((resolve) => handler({ type: 'STOP' }, {}, resolve));
+    release();
+    assert.equal(tabs, expected);
+  });
+}

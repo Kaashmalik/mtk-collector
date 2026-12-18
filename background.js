@@ -281,6 +281,11 @@ if (typeof importScripts === 'function') importScripts(
   } catch (_) { /* notification listeners are optional */ }
 
   async function state() { return chromeApi.storage.local.get(['running', 'run', 'workers', 'settings']); }
+  // Search tabs at once: the owner's side-panel choice (1-3), else the guard default.
+  function tabLimit(settings) {
+    const chosen = Math.floor(Number(settings?.maxTabs) || 0);
+    return chosen >= 1 ? Math.min(3, chosen) : MTK.GUARD_DEFAULTS.maxTabs;
+  }
   function control(operation) {
     const pending = controlTail.then(operation);
     controlTail = pending.catch(() => {});
@@ -669,7 +674,7 @@ if (typeof importScripts === 'function') importScripts(
     const workers = [];
     const runningJobs = [];
     for (const { job, tabId } of reused) {
-      if (workers.length >= MTK.GUARD_DEFAULTS.maxTabs) { requeue.push(job); continue; }
+      if (workers.length >= tabLimit((await chromeApi.storage.local.get(['settings'])).settings)) { requeue.push(job); continue; }
       const owner = `${ownerPrefix}-${++ownerSequence}`;
       const running = await MTK.Store.updateJob(job.job_key, { status: 'running', lease_owner: owner, run_id: runId, lease_expires_at: now + 120_000, active_tab_id: tabId, heartbeat_at: now, last_error: '' });
       if (running) runningJobs.push({ job: running, tabId });
@@ -1709,9 +1714,10 @@ if (typeof importScripts === 'function') importScripts(
       }
     }
     let created = 0;
-    while (created < MTK.GUARD_DEFAULTS.maxTabs) {
+    const limit = tabLimit(settingsLocal.settings);
+    while (created < limit) {
       const latest = await chromeApi.storage.local.get(['run', 'running', 'workers']);
-      if (!latest.running || latest.run?.id !== runId || (latest.workers || []).length >= MTK.GUARD_DEFAULTS.maxTabs) break;
+      if (!latest.running || latest.run?.id !== runId || (latest.workers || []).length >= limit) break;
       const owner = `${ownerPrefix}-${++ownerSequence}`;
       // A disabled source lane is parked untouched (status stays queued, no attempt
       // burned, no tab opened); it resumes the moment the source is enabled again.
@@ -2044,7 +2050,7 @@ if (typeof importScripts === 'function') importScripts(
     }).catch((error) => event('tab_remove_failed', { reason: error.message }));
   });
   async function reconcileAfterRestart() {
-    const local = await chromeApi.storage.local.get(['workers', 'running', 'run']);
+    const local = await chromeApi.storage.local.get(['workers', 'running', 'run', 'settings']);
     const workers = local.workers || [];
     const jobs = await MTK.Store.getAll('jobs');
     const runId = local.running ? await control(ensureRunUnlocked) : '';
@@ -2058,7 +2064,7 @@ if (typeof importScripts === 'function') importScripts(
       const tab = await chromeApi.tabs.get(worker.tabId).catch(() => null);
       const validTab = tab && /^https:\/\/(www\.)?google\.com\//.test(tab.url || '');
       const owner = worker.owner || job?.lease_owner || `${ownerPrefix}-${++ownerSequence}`;
-      if (runId && validTab && alive.length < MTK.GUARD_DEFAULTS.maxTabs
+      if (runId && validTab && alive.length < tabLimit(local.settings)
         && job?.status === 'running' && (!job.lease_owner || job.lease_owner === owner)) {
         const attached = await MTK.Store.attachJobToRun(job.job_key, owner, runId, worker.tabId);
         if (attached) {
