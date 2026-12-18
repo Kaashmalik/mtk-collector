@@ -8,7 +8,7 @@ if (typeof importScripts === 'function') importScripts(
 
 (() => {
   const ALARM_NAME = 'mtk-collector-tick';
-  const VERSION = '1.3.1'; // keep in sync with manifest.json
+  const VERSION = '1.3.2'; // keep in sync with manifest.json
   const chromeApi = globalThis.chrome;
   const ownerPrefix = `worker-${crypto.randomUUID()}`;
   const bootAt = Date.now();
@@ -218,6 +218,22 @@ if (typeof importScripts === 'function') importScripts(
   // Polls the interrupted tab until two consecutive clean checks confirm the human solved
   // the challenge (or 5 minutes elapse). The solve is recorded but the deliberate
   // "resume" click and the cooldown ladder still apply.
+  // Wait after a person solves a CAPTCHA before collection resumes on its own.
+  const SOLVED_RESUME_MS = Number(globalThis.MTK_SOLVED_RESUME_MS ?? 2 * 60_000);
+  function scheduleSolvedResume(resumeAt) {
+    const timer = setTimeout(() => void autoResumeIfSolved(), Math.max(0, resumeAt - Date.now()) + 500);
+    if (typeof timer.unref === 'function') timer.unref();
+  }
+  // Restart-safe: also called from the periodic alarm, so a sleeping worker still resumes.
+  async function autoResumeIfSolved() {
+    const guard = (await chromeApi.storage.local.get(['guard'])).guard || {};
+    if (!guard.requiresHuman || !guard.challenge?.solvedAt || guard.stopForDay) return null;
+    if (Number(guard.cooldownUntil || 0) > Date.now()) return null;
+    await event('challenge_auto_resumed', { solved_at: guard.challenge.solvedAt });
+    const result = await resumeAfterHuman();
+    if (!result?.ok) await event('auto_resume_failed', { reason: result?.error || 'unknown' });
+    return result;
+  }
   function startChallengeWatch(tabId, jobKey, options = {}) {
     stopChallengeWatch();
     const pollMs = Number(options.pollMs || globalThis.MTK_CHALLENGE_POLL_MS || 3000);
@@ -239,7 +255,12 @@ if (typeof importScripts === 'function') importScripts(
             const guard = local.guard || {};
             if (guard.requiresHuman) {
               const solvedAt = new Date().toISOString();
-              await chromeApi.storage.local.set({ guard: { ...guard, challenge: { ...(guard.challenge || {}), solvedAt, resolvedBy: 'auto_detected' } } });
+              // A person solved it: the long cooldown is for unattended blocks. Resume
+              // after a short settle instead (slower pace, see resumeAfterHuman); the
+              // second block of the day still stops collection until tomorrow.
+              const resumeAt = Math.min(Number(guard.cooldownUntil || 0) || Infinity, Date.now() + SOLVED_RESUME_MS);
+              await chromeApi.storage.local.set({ guard: { ...guard, cooldownUntil: resumeAt, challenge: { ...(guard.challenge || {}), solvedAt, resolvedBy: 'auto_detected' } } });
+              scheduleSolvedResume(resumeAt);
               await appendChallengeLog({ at: solvedAt, event: 'solved', resolved_by: 'auto_detected', job_key: jobKey });
               setBadge('');
               try { await chromeApi.notifications?.clear?.(CHALLENGE_NOTIFICATION_ID); } catch (_) { /* best effort */ }
@@ -708,7 +729,8 @@ if (typeof importScripts === 'function') importScripts(
     const local = await chromeApi.storage.local.get(['guard']);
     const guard = local.guard || {};
     const today = dailyKey();
-    if (Number(guard.cooldownUntil || 0) > Date.now()) return { ok: false, error: 'cooldown_active' };
+    const settleUntil = guard.challenge?.solvedAt ? Math.min(Number(guard.cooldownUntil || 0), Date.parse(guard.challenge.solvedAt) + SOLVED_RESUME_MS) : Number(guard.cooldownUntil || 0);
+    if (settleUntil > Date.now()) return { ok: false, error: 'cooldown_active', until: settleUntil };
     if (guard.stopForDay && guard.day === today) return { ok: false, error: 'daily_block_limit' };
     const jobs = await MTK.Store.getAll('jobs');
     const paused = jobs.filter((job) => job.status === 'paused' && job.last_error === 'block_detected');
@@ -732,11 +754,11 @@ if (typeof importScripts === 'function') importScripts(
     for (const { job, tabId } of reused) {
       if (workers.length >= tabLimit((await chromeApi.storage.local.get(['settings'])).settings)) { requeue.push(job); continue; }
       const owner = `${ownerPrefix}-${++ownerSequence}`;
-      const running = await MTK.Store.updateJob(job.job_key, { status: 'running', lease_owner: owner, run_id: runId, lease_expires_at: now + 120_000, active_tab_id: tabId, heartbeat_at: now, last_error: '' });
+      const running = await MTK.Store.updateJob(job.job_key, { status: 'running', lease_owner: owner, run_id: runId, lease_expires_at: now + 120_000, active_tab_id: tabId, heartbeat_at: now, last_error: '', pace_heat: Math.max(2, Number(job.pace_heat || 0)) });
       if (running) runningJobs.push({ job: running, tabId });
       workers.push({ tabId, job_key: job.job_key, owner, runId, nextActionAt: 0 });
     }
-    for (const job of requeue) await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '' });
+    for (const job of requeue) await MTK.Store.updateJob(job.job_key, { status: 'queued', lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: '', pace_heat: Math.max(2, Number(job.pace_heat || 0)) });
     await mutateWorkers(() => workers);
     stopChallengeWatch();
     setBadge('');
@@ -1061,6 +1083,10 @@ if (typeof importScripts === 'function') importScripts(
   const DETAIL_QUEUE_HIGH = 16;
   const DETAIL_QUEUE_LOW = 8;
   const DETAIL_FAILS_TO_DISABLE = 3;
+  // In-list panel clicks time out (10s each) when the Maps window is hidden or busy.
+  // Two in a row stop them for the rest of the search; card details are kept.
+  const IN_TAB_FAILS_TO_STOP = 2;
+  const inTabFails = new Map();
   const DETAIL_LOAD_MS = Number(globalThis.MTK_DETAIL_LOAD_MS ?? 15_000);
   const DETAIL_RETRY_MS = Number(globalThis.MTK_DETAIL_RETRY_MS ?? 600);
   const DETAIL_READ_TRIES = 14; // ~8 s of hydration polling per place
@@ -1143,12 +1169,12 @@ if (typeof importScripts === 'function') importScripts(
     async function run() {
       while (lane.queue.length && !lane.stopped) {
         const entry = lane.queue.shift();
-        if (!(await mayAct(feedTabId, fence))) { lane.stopped = true; break; }
+        if (!(await mayAct(feedTabId, fence))) { lane.stopped = true; await event('detail_lane_stopped', { job_key: job.job_key, reason: 'not_current' }); break; }
         if (lane.disabled) { await finish(entry, null); continue; }
         await sleep(gapFor('panel', lane.heat));
         let result;
         try { result = await readPlace(entry.url, entry.record.name); } catch (error) { result = { ok: false, error: error.message }; }
-        if (result?.error === 'fenced') { lane.stopped = true; break; }
+        if (result?.error === 'fenced') { lane.stopped = true; await event('detail_lane_stopped', { job_key: job.job_key, reason: 'fenced' }); break; }
         if (result?.blocked) {
           lane.stopped = true;
           const local = await chromeApi.storage.local.get(['guard']);
@@ -1192,6 +1218,12 @@ if (typeof importScripts === 'function') importScripts(
     return lane;
   }
 
+  async function noteInTabFail(failKey, job, reason) {
+    const fails = Number(inTabFails.get(failKey) || 0) + 1;
+    inTabFails.set(failKey, fails);
+    if (inTabFails.size > 50) inTabFails.delete(inTabFails.keys().next().value);
+    if (fails === IN_TAB_FAILS_TO_STOP) await event('panel_reads_stopped', { job_key: job.job_key, reason });
+  }
   // Panel enrichment. Records with a place link go to the detail lane (non-blocking);
   // the rest are read in-tab by clicking their card, which must happen now, while the
   // extracted cards are still rendered — Maps virtualises them away once the feed scrolls.
@@ -1207,6 +1239,8 @@ if (typeof importScripts === 'function') importScripts(
         continue;
       }
       if (panelCount >= PANELS_PER_STEP) continue;
+      const failKey = `${fence.runId}|${fence.jobKey}`;
+      if (Number(inTabFails.get(failKey) || 0) >= IN_TAB_FAILS_TO_STOP) continue;
       // Stop stays instant mid-run: the sleep is abortable and the loop checks the
       // running flag between panels (records already saved are kept, of course).
       if (!(await mayAct(tabId, fence))) return null;
@@ -1223,13 +1257,16 @@ if (typeof importScripts === 'function') importScripts(
         }
         if (!panelResult?.panel) {
           await event('panel_skipped', { job_key: job.job_key, reason: panelResult?.error || 'panel_not_verified' });
+          await noteInTabFail(failKey, job, panelResult?.error || 'panel_not_verified');
           continue;
         }
+        inTabFails.delete(failKey);
         const enriched = mergePanel(entry.record, panelResult.panel, job);
         if (!(await commitLead(enriched, fence))) return null;
         entry.record = enriched;
       } catch (error) {
         await event('panel_skipped', { job_key: job.job_key, reason: error.message });
+        await noteInTabFail(failKey, job, error.message);
       }
     }
     if (lane && lane.queue.length > DETAIL_QUEUE_HIGH) await lane.waitBelow(DETAIL_QUEUE_LOW);
@@ -2096,6 +2133,7 @@ if (typeof importScripts === 'function') importScripts(
   });
   chromeApi.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === ALARM_NAME) return Promise.all([
+      autoResumeIfSolved().catch((error) => event('auto_resume_failed', { reason: error.message })),
       drive().catch((error) => event('drive_failed', { reason: error.message })),
       drainWebsiteQueue(),
       drainOutbox({}).catch((error) => event('sync_failed', { reason: error.message }))

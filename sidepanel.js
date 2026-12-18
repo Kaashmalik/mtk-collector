@@ -25,7 +25,8 @@ function formatRemaining(until) {
 }
 function guardText(guard) {
   if (guard.stopForDay) return 'Stopped for today after two Google block pages. Try again tomorrow.';
-  if (guard.cooldownUntil > Date.now()) return `Cooling down: ${formatRemaining(guard.cooldownUntil)} left.`;
+  if (guard.cooldownUntil > Date.now() && guard.challenge?.solvedAt) return `CAPTCHA solved. Continuing on its own in ${formatRemaining(guard.cooldownUntil)}, at a slower pace.`;
+  if (guard.cooldownUntil > Date.now()) return `Cooling down: ${formatRemaining(guard.cooldownUntil)} left. Solve the CAPTCHA in the Google tab to continue sooner.`;
   return '';
 }
 function problemText(code) {

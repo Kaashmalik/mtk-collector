@@ -33,7 +33,7 @@ test('heat rises on a warning, cools after five clean steps, and stays within 0-
   assert.deepEqual({ ...MTK.paceBounds('step', 99) }, { ...MTK.paceBounds('step', 3) }, 'out-of-range heat is clamped');
 });
 
-function setup({ readPlace, count = 2, duplicate = null }) {
+function setup({ readPlace, count = 2, duplicate = null, noLinks = false }) {
   const fake = createChrome();
   const data = { jobs: [{ job_key: 'k1', keyword: 'dentist', city: 'Lahore', cc: 'PK', status: 'running', target: 10, collected: 0, page: 1, lease_owner: 'w' }], events: [], leads: [] };
   const events = [];
@@ -70,7 +70,7 @@ function setup({ readPlace, count = 2, duplicate = null }) {
       const names = ['Smile Dental', 'City Dentist', 'Bright Teeth', 'Care Dental'];
       return { blocked: false, drift: false, noResults: false, feedReady: true, reachedEnd: true, cardCount: count, selectorHits: {},
         records: names.slice(0, count).map((name, index) => ({ card_index: index, place_id: `ChIJ${index + 1}`, name,
-          source_link: `https://www.google.com/maps/place/${encodeURIComponent(name)}/data=!1sChIJ${index + 1}` })) };
+          source_link: noLinks ? '' : `https://www.google.com/maps/place/${encodeURIComponent(name)}/data=!1sChIJ${index + 1}` })) };
     }
     if (message.type === 'READ_PLACE') return readPlace(message);
     if (message.type === 'READ_PANEL') return { ok: false, error: 'card_missing' };
@@ -215,4 +215,16 @@ test('nothing is sent without a CRM connection or with auto-send turned off', as
     assert.equal(events.some((entry) => entry.type === 'crm_auto_sync'), false);
     assert.match(message, /search done/, 'the finish notification still appears');
   }
+});
+
+test('two failed in-list reads stop further clicks for that search; card details are kept (1.3.2)', async () => {
+  const { fake, data, events, sent } = setup({ readPlace: () => ({ ok: false }), count: 4, noLinks: true });
+  const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/maps/search/dentist+in+Lahore', windowId: 7 });
+  await fake.chrome.storage.local.set({ running: true, workers: [{ tabId: tab.id, job_key: 'k1', owner: 'w', nextActionAt: 0 }] });
+  const listener = fake.chrome.runtime.onMessage.listeners()[0];
+  await new Promise((resolve) => listener({ type: 'PAGE_READY' }, { tab: { id: tab.id } }, resolve));
+  await until(() => data.jobs[0].status === 'done');
+  assert.equal(sent.filter((entry) => entry.type === 'READ_PANEL').length, 2, 'clicks stop after two failures');
+  assert.equal(events.filter((entry) => entry.type === 'panel_reads_stopped').length, 1);
+  assert.equal(data.leads.length, 4, 'every business is still saved from its card');
 });

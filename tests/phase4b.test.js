@@ -227,3 +227,53 @@ test('go-to-blocked-tab activates the interrupted tab from the notification bann
   assert.equal(response.ok, true);
   assert.equal((await fake.chrome.tabs.get(tab.id)).active, true);
 });
+
+test('a solved CAPTCHA shortens the cooldown and collection resumes on its own (1.3.2)', async () => {
+  const fake = createChrome();
+  const { data, MTK } = blockStub();
+  data.jobs.push({ job_key: 'pharmacy|Lahore|PK', keyword: 'pharmacy', city: 'Lahore', cc: 'PK', status: 'running', active_tab_id: 1, lease_owner: 'w' });
+  await fake.chrome.storage.local.set({ running: true, workers: [{ tabId: 1, job_key: 'pharmacy|Lahore|PK', owner: 'w' }] });
+  await fake.chrome.tabs.create({ url: 'https://www.google.com/sorry/index' });
+  let pollResult = { blocked: true, kind: 'captcha' };
+  fake.chrome.tabs.sendMessage = async () => pollResult;
+  loadSources(['background.js'], { fake, globals: { MTK, ...fetchConfigGlobals, MTK_CHALLENGE_POLL_MS: 5, MTK_SOLVED_RESUME_MS: 40 } });
+  const listener = fake.chrome.runtime.onMessage.listeners()[0];
+  await new Promise((resolve, reject) => { listener({ type: 'PAGE_READY' }, { tab: { id: 1 } }, resolve); setTimeout(() => reject(new Error('no response')), 2000); });
+  const blocked = (await fake.chrome.storage.local.get(['guard'])).guard;
+  assert.ok(blocked.cooldownUntil - Date.now() > 10 * 60_000, 'an unattended block keeps the long cooldown');
+  pollResult = { blocked: false, kind: '' };
+  await sleep(30);
+  const solved = (await fake.chrome.storage.local.get(['guard'])).guard;
+  assert.ok(solved.challenge.solvedAt);
+  assert.ok(solved.cooldownUntil - Date.now() < 1000, 'the person solved it: only a short settle remains');
+  await sleep(800);
+  const after = (await fake.chrome.storage.local.get(['guard', 'running'])).guard;
+  assert.equal(after.requiresHuman, false, 'resumed without another click');
+  assert.ok(data.events.some((entry) => entry.type === 'challenge_auto_resumed'));
+  assert.ok(Number(data.jobs[0].pace_heat) >= 2, 'the resumed job runs at a slower pace');
+});
+
+test('manual resume after a solve does not wait out the full cooldown (1.3.2)', async () => {
+  const fake = createChrome();
+  const { data, MTK } = blockStub();
+  data.jobs.push({ job_key: 'pharmacy|Lahore|PK', keyword: 'pharmacy', city: 'Lahore', cc: 'PK', status: 'paused', last_error: 'block_detected', collected: 0, target: 10 });
+  const solvedAt = new Date(Date.now() - 5 * 60_000).toISOString();
+  await fake.chrome.storage.local.set({ running: false, guard: { day: new Date().toISOString().slice(0, 10), requiresHuman: true, stopForDay: false,
+    cooldownUntil: Date.now() + 10 * 60_000, challenge: { kind: 'captcha', solvedAt } } });
+  loadSources(['background.js'], { fake, globals: { MTK, ...fetchConfigGlobals, MTK_CHALLENGE_POLL_MS: 3600_000 } });
+  const response = await fake.chrome.runtime.sendMessage({ type: 'RESUME_AFTER_HUMAN' });
+  assert.equal(response.ok, true);
+  assert.equal(data.jobs[0].status, 'queued');
+  assert.equal(data.jobs[0].pace_heat, 2);
+});
+
+test('an unsolved block still refuses to resume during the cooldown', async () => {
+  const fake = createChrome();
+  const { MTK } = blockStub();
+  await fake.chrome.storage.local.set({ running: false, guard: { day: new Date().toISOString().slice(0, 10), requiresHuman: true, stopForDay: false,
+    cooldownUntil: Date.now() + 10 * 60_000, challenge: { kind: 'captcha', solvedAt: null } } });
+  loadSources(['background.js'], { fake, globals: { MTK, ...fetchConfigGlobals, MTK_CHALLENGE_POLL_MS: 3600_000 } });
+  const response = await fake.chrome.runtime.sendMessage({ type: 'RESUME_AFTER_HUMAN' });
+  assert.equal(response.ok, false);
+  assert.equal(response.error, 'cooldown_active');
+});
