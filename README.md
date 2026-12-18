@@ -4,7 +4,7 @@
 
 MTK Collector runs in the user's Chrome profile, stores records locally in IndexedDB, and never talks to any paid API. It is built for careful, human-supervised use: no API keys, no proxies, no stealth, and no automated challenge solving — a detected block always pauses for a human.
 
-> **Project status:** v1.1.0. Phases A–E of the v2 plan ([MTK_COLLECTOR_V2_PLAN.md](MTK_COLLECTOR_V2_PLAN.md)) are implemented, plus the Eclair-verified **Maps feed loop** (v1.1.0): collection drives the real `google.com/maps/search` feed from the service worker — extract before scrolling, scroll the feed container, never the window. Live Chrome pilot validation remains pending manual runs (see *Roadmap*).
+> **Project status:** v1.3.0: Eclair-speed collection with automatic slow-down, a detail tab for place pages, a one-field side panel and a Settings page ([plan](docs/2026-12-18-SPEED-AND-SIMPLE-PANEL-PLAN.md)). Earlier: v1.1.0. Phases A–E of the v2 plan ([MTK_COLLECTOR_V2_PLAN.md](MTK_COLLECTOR_V2_PLAN.md)) are implemented, plus the Eclair-verified **Maps feed loop** (v1.1.0): collection drives the real `google.com/maps/search` feed from the service worker — extract before scrolling, scroll the feed container, never the window. Live Chrome pilot validation remains pending manual runs (see *Roadmap*).
 
 The dated [lead-engine upgrade plan](docs/2026-12-16-MTKCODEX-LEAD-ENGINE-PLAN.md#155-implementation-log) now has extension-side Phase 1 correctness/data-safety changes Phase 2 durable-engine changes (run fencing, per-commit daily cap, restart reconciliation) and Phase 3 enrichment changes (bounded website queue with cache and retries, final-extraction readiness, branch-safe identity), each with regression tests. Real Chrome acceptance and CRM-side work remain pending; this is not a new release.
 
@@ -20,10 +20,10 @@ The dated [lead-engine upgrade plan](docs/2026-12-16-MTKCODEX-LEAD-ENGINE-PLAN.m
 
 ## 🔄 CRM sync (capture tokens)
 
-No secrets ship with the extension. Each person pastes their own **capture token** (CRM: Admin → Raw leads → Capture tokens) and the CRM address into the side panel:
+No secrets ship with the extension. Each person pastes their own **capture token** (CRM: Admin → Raw leads → Capture tokens) and the CRM address on the Settings page (⚙ in the side panel):
 
 - **Test** does a `GET /api/capture` handshake and shows who the token belongs to.
-- **Send to CRM** (dashboard, per selection) or **Sync all leads now** (side panel) queues leads into a local outbox and drains it in batches of ≤10 to `POST /api/capture`.
+- **Send to CRM** (dashboard, per selection) or **Sync all leads now** (Settings) queues leads, and each finished search queues its own leads automatically (1.3.0), into a local outbox and drains it in batches of ≤10 to `POST /api/capture`.
 - `client_ref` = the collector's `lead_key`, so **resending the same lead is a no-op upsert** — on both sides.
 - Failures back off exponentially (5 min → 12 h cap; a 429 doubles the wait); a 401/403 parks entries as `auth_error` until the human fixes the token. Payloads are snapshotted at queue time, and re-queueing never resets the backoff ladder.
 - Leads land in the CRM's **Admin → Raw leads** as Maps rows (tier/score/rating carried as collected facts, review-first) — never straight into `leads`, and WhatsApp sending stays CRM-side.
@@ -39,7 +39,8 @@ Six country codes and 24 cities ([config/locations.json](config/locations.json))
 ## 🛡️ Safety and collection limits
 
 - Use a **separate Chrome profile that is not signed in to Google**.
-- Defaults: **2 tabs**, humanized scrolling, randomized **4–9 s** panel gaps / **5–10 s** page gaps, and a **60–120 s breather every 25–40 panels** (re-rolled each cycle), plus quiet hours as an active-collection window.
+- Defaults (1.3.0): **2 search tabs** (1–3 in the side panel), Eclair pace while Google answers normally: **0.9–2 s** between detail reads and **1.2–2.2 s** between scrolls. Warning signs (a list slow to appear, a spinner that will not finish, detail reads failing) raise a "heat" level that stretches every gap up to 5× and brings back the **60–120 s breather every 25–40 panels**; five clean steps lower it again. Quiet hours remain an optional collection window.
+- A list that never appears, keeps spinning or stops moving is **reloaded up to twice on its own** before the job pauses with a plain reason.
 - A detected block applies a **15 → 30 → 60 → 120 min** cooldown. Two block pages in one day stop collection for that day. The watcher only clears a challenge after **two consecutive clean polls** (3 s apart), and resuming never reloads a solved page. Hidden captcha widgets don't count as blocks.
 - The service worker stays alive through long runs via a content-script keep-alive ping; STOP cancels within a breath via abortable sleeps.
 - Data remains in the browser until the user exports, backs up, or sends it to the CRM. Protect downloaded exports as business data.
@@ -49,11 +50,11 @@ Six country codes and 24 cities ([config/locations.json](config/locations.json))
 ## 🧩 How it fits together
 
 ```text
-Side panel                      Dashboard
-  ├─ campaign + preset jobs       ├─ health tiles, filters, charts
-  ├─ job queue cards              ├─ provenance drawer per lead
-  ├─ CRM connection card         ├─ export selected / send to CRM
-  └─ quiet hours, enrichment, DNC └─ activity log, diagnostics
+Side panel (1.3.0)              Settings page          Dashboard
+  ├─ "dentists in Lahore" + Start ├─ CRM + auto-send      ├─ health tiles, filters, charts
+  ├─ Live: jobs, CAPTCHA banner   ├─ website details      ├─ provenance drawer per lead
+  └─ Latest leads, export, CRM    ├─ web results, hours   ├─ export selected / send to CRM
+                                  └─ backup, DNC, theme   └─ activity log, diagnostics
            │                              │
            ▼                              ▼
 Background service worker ── feed loop, leases, pacing, cooldowns, sync outbox
@@ -71,8 +72,11 @@ background tabs, so the tab only ever acts when told):
 1. **FEED_STEP** — the content script reads the currently rendered cards **before**
    anything scrolls, because Maps virtualises off-screen cards away. The step reports
    new records plus feed metrics (height, loading, end-of-list marker).
-2. Save the new leads (dedupe, phone parsing, provenance), then open place panels
-   for cards worth enriching — indexes are only valid before the next scroll.
+2. Save the new leads (dedupe, phone parsing, provenance). Cards worth enriching that
+   carry a place link go to the **detail lane**: a second tab in the same worker window
+   opens each place page from a queue while the list keeps scrolling (Eclair's design).
+   Three failed place reads in a row switch the job back to clicking cards in the list.
+   Places checked in the last 30 days are not reopened.
 3. **FEED_SCROLL** — the `div[role="feed"]` container is nudged one screenful
    (window scrolling does nothing on the Maps SPA).
 4. Termination: the target is reached, Google renders its *"You've reached the end of
@@ -81,17 +85,18 @@ background tabs, so the tab only ever acts when told):
    A feed that never renders pauses the job as `feed_not_ready` after ~20 s rather than
    spinning.
 
-Step gaps stay humanized (4–9 s), the 60–120 s panel-streak breather still applies, and
-STOP is honored between every step.
+Step gaps follow the adaptive heat described above, and STOP is honored between every
+step and every detail read.
 
 ### Repository map
 
 ```text
-manifest.json        Chrome MV3 config (v1.1.0; CRM origin is an optional host permission)
+manifest.json        Chrome MV3 config (v1.3.0; CRM origin is an optional host permission)
 background.js        Feed loop, leases, pacing, cooldowns, message handlers, CRM outbox drain
 content.js           FEED_STEP/FEED_SCROLL, card/panel reading, block detection, challenge watch
 dashboard.*          Review dashboard (tiles, table, drawer, diagnostics)
-sidepanel.*          Jobs, presets, CRM connection, settings
+sidepanel.*          One-field start, live jobs, latest leads
+settings.*           CRM connection and auto-send, enrichment, sources, hours, backup, DNC, theme
 lib/compliance.js    The shared never-visit blocklist (fail-safe)
 lib/sync.js          Capture-token client: handshake, maps items, batches, backoff
 lib/store.js         IndexedDB (DB v4): leads, jobs, events, seen, outbox
@@ -105,8 +110,8 @@ docs/RELIABILITY.md  Reliability invariants and validation notes
 
 1. Download the zip from the CRM (Admin → Raw leads → *Download collector*; the manifest is pre-set to that CRM origin) or clone this repository.
 2. Open `chrome://extensions`, turn on **Developer mode**, and **Load unpacked** the `mtk-collector` folder.
-3. Open the side panel, pick a campaign lane (or a preset), add a small test job, and start with a fresh, unsigned-in profile.
-4. For CRM sync: paste the CRM address and your capture token, press **Test**, then **Sync all leads now** whenever you like — the outbox keeps retrying on its own.
+3. Open the side panel, type a search such as `dentists in Lahore` (or tap a quick pick), and press **Start** in a fresh, unsigned-in profile.
+4. For CRM sync: open **⚙ Settings**, paste the CRM address and your capture token, press **Test**. Each finished search then sends its leads on its own (switch in Settings); **Sync all leads now** is still there, and the outbox keeps retrying.
 
 ## 🧪 Tests
 
@@ -116,7 +121,7 @@ No npm packages are required. Run from the repository root:
 node --test
 ```
 
-Current checked result: **180 passed, 0 failed** on Node v24.19.0. Suites cover safety, durable execution, enrichment, catalog/campaigns, CRM receipts, organic Search, approved-list imports, cursor-based dashboard paging, appearance preferences and the live-use robustness fixes (hidden/stuck Maps lists, worker windows, private-address blocking, size caps, sync deadlines). Passing tests do not establish live Google parser accuracy or live collection results.
+Current checked result: **195 passed, 0 failed** on Node v24.19.0 (1.3.0 adds `tests/speed.test.js` and `tests/quick-start.test.js`). Suites cover safety, durable execution, enrichment, catalog/campaigns, CRM receipts, organic Search, approved-list imports, cursor-based dashboard paging, appearance preferences and the live-use robustness fixes (hidden/stuck Maps lists, worker windows, private-address blocking, size caps, sync deadlines). Passing tests do not establish live Google parser accuracy or live collection results.
 
 ### Optional native-browser fixture smoke
 
@@ -136,8 +141,8 @@ import check). This is a local fixture measurement, not a field-pilot result.
 
 ### New source and dashboard controls
 
-- Organic Search: explicitly enable it under **Optional sources**, then choose it
-  as the manual query source. Snippet observations remain unverified and review-first.
+- Organic Search: turn on **Google web results** in Settings; each Start then also
+  queues one web search for the same words. Snippet observations remain unverified and review-first.
 - Approved lists: open **Review and import an approved CSV list**. The registry
   `config/sources.json` ships empty; no external source has been approved.
 - Dashboard: filters run in the worker; each indexed page returns at most 100 rows.
