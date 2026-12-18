@@ -18,6 +18,7 @@ async function refresh() {
   const websiteEnabled = settings.websiteEnrichment === true && await chrome.permissions.contains({ origins: ['https://*/*'] });
   $('website-status').textContent = websiteEnabled ? 'On' : 'Off';
   $('enable-websites').textContent = websiteEnabled ? 'Turn off' : 'Turn on';
+  $('auto-sync').checked = settings.autoSync !== false;
   const searchOn = settings.sources?.googleSearch === true;
   $('source-google-search').checked = searchOn;
   $('sources-status').textContent = searchOn ? 'On: Start also queues one web search, kept for your review.' : 'Off.';
@@ -59,6 +60,7 @@ $('crm-save').addEventListener('click', async () => {
   await saveSettings({ crm: { baseUrl, token } });
   status.textContent = 'Saved. Press Test to confirm.';
 });
+$('auto-sync').addEventListener('change', () => void saveSettings({ autoSync: $('auto-sync').checked }));
 $('crm-test').addEventListener('click', async () => {
   $('crm-status').textContent = 'Testing…';
   const result = await request('CRM_TEST');

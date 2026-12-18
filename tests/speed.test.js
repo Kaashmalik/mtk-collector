@@ -173,3 +173,46 @@ test('a place checked in the last 30 days is not reopened and stays fresh', asyn
   assert.equal(data.leads[0].freshness, 'fresh');
   assert.equal(data.leads[0].last_verified_at, checked);
 });
+
+async function finishOneJob(settings) {
+  const { createIndexedDB } = require('./fake-indexeddb');
+  const core = ['lib/normalize.js', 'lib/phone-rules.js', 'lib/selectors.js', 'lib/parse-card.js',
+    'lib/dedupe.js', 'lib/queue.js', 'lib/guard.js', 'lib/parse-panel.js', 'lib/score.js', 'lib/export.js', 'lib/store.js', 'lib/sync.js'];
+  const fake = createChrome();
+  const { context: { MTK } } = loadSources([...core, 'background.js'], { fake, globals: { indexedDB: createIndexedDB(),
+    fetch: async (url) => String(url).startsWith('https://crm.example')
+      ? { ok: false, status: 503, headers: { get: () => null }, json: async () => ({}), text: async () => '' }
+      : { json: async () => [] } } });
+  MTK.panelWorthOpening = () => false;
+  MTK.randomGap = () => 1;
+  await MTK.Store.saveJob({ job_key: 'k', keyword: 'pharmacy', city: 'Lahore', cc: 'PK', status: 'running', target: 50, collected: 0, page: 1, lease_owner: 'w', lease_expires_at: Date.now() + 120_000 });
+  const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/maps/search/pharmacy+in+Lahore' });
+  await fake.chrome.storage.local.set({ running: true, settings,
+    workers: [{ tabId: tab.id, job_key: 'k', owner: 'w', nextActionAt: 0 }] });
+  fake.chrome.tabs.sendMessage = async (_id, message) => message.type === 'FEED_STEP'
+    ? { feedReady: true, reachedEnd: true, cardCount: 2, records: [
+      { card_index: 0, place_id: 'ChIJa', name: 'Al Noor Pharmacy', phone: '0300 1234567' },
+      { card_index: 1, place_id: 'ChIJb', name: 'No Phone Chemist' }] }
+    : undefined;
+  const handler = fake.chrome.runtime.onMessage.listeners()[0];
+  await new Promise((resolve) => handler({ type: 'PAGE_READY' }, { tab }, resolve));
+  await until(() => fake.state.notifications.has('mtk-collector-done'));
+  return { events: await MTK.Store.getAll('events'), message: fake.state.notifications.get('mtk-collector-done').message };
+}
+
+
+test('a finished job sends its leads to a connected CRM and the last one notifies', async () => {
+  const { events, message } = await finishOneJob({ crm: { baseUrl: 'https://crm.example', token: 'mtkc_x' } });
+  const auto = events.find((entry) => entry.type === 'crm_auto_sync');
+  assert.ok(auto, 'the job queued its leads for the CRM');
+  assert.equal(auto.details.queued, 1, 'only the lead with a phone is sent');
+  assert.match(message, /1 search done/);
+});
+
+test('nothing is sent without a CRM connection or with auto-send turned off', async () => {
+  for (const settings of [{}, { crm: { baseUrl: 'https://crm.example', token: 'mtkc_x' }, autoSync: false }]) {
+    const { events, message } = await finishOneJob(settings);
+    assert.equal(events.some((entry) => entry.type === 'crm_auto_sync'), false);
+    assert.match(message, /search done/, 'the finish notification still appears');
+  }
+});

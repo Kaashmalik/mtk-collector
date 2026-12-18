@@ -273,6 +273,10 @@ if (typeof importScripts === 'function') importScripts(
     });
     chromeApi.notifications?.onClicked?.addListener?.((notificationId) => {
       void (async () => {
+        if (notificationId === 'mtk-collector-done') {
+          await chromeApi.tabs.create({ url: chromeApi.runtime.getURL('dashboard.html') }).catch(() => {});
+          return;
+        }
         if (notificationId !== CHALLENGE_NOTIFICATION_ID) return;
         const tabId = (await chromeApi.storage.local.get(['guard'])).guard?.challenge?.tabId;
         if (tabId) await showTab(tabId);
@@ -409,6 +413,58 @@ if (typeof importScripts === 'function') importScripts(
       rules_version: scoring?.rules_version || String(scoring?.version || '')
     }));
     return sourceMetaPromise;
+  }
+  // Bulk hand-off: every lead with a usable contact channel, DNC-filtered, optionally
+  // narrowed (auto-sync passes one finished job's campaign).
+  async function bulkSyncKeys(narrow = () => true) {
+    const [leads, local] = await Promise.all([MTK.Store.getAll('leads'), chromeApi.storage.local.get(['settings'])]);
+    const dnc = local.settings?.doNotContact || [];
+    // Rows the CRM rejected stay in human review: a bulk hand-off must not resurrect
+    // them. Re-syncing a specific lead one by one stays a deliberate human decision.
+    const rejectedKeys = new Set((await MTK.Store.getAll('outbox'))
+      .filter((entry) => entry?.status === 'rejected').map((entry) => String(entry.lead_key || '')));
+    return leads
+      // Organic-search staging is review-first (plan §3.3): snippet-level rows —
+      // even contactable-looking ones — never hand off to the CRM in bulk.
+      .filter((lead) => !(['google_search', 'approved_list'].includes(lead.source_kind) && lead.needs_review))
+      .filter((lead) => (lead.phone_e164 || lead.email) && !(typeof MTK.dncMatch === 'function' && MTK.dncMatch(lead, dnc)))
+      .filter(narrow)
+      .map((lead) => String(lead.lead_key || ''))
+      .filter((key) => key && !rejectedKeys.has(key));
+  }
+  // After each finished job (1.3.0): send its leads to the CRM when a connection is saved
+  // (Settings → "Send new leads automatically", on by default), and tell the person once
+  // the whole queue is done. Never blocks or fails the job itself.
+  const DONE_NOTIFICATION_ID = 'mtk-collector-done';
+  async function afterJobDone(job) {
+    try {
+      const settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
+      if (settings.crm?.baseUrl && settings.crm?.token && settings.autoSync !== false) {
+        const campaign = job.campaign_id || job.job_key;
+        const keys = await bulkSyncKeys((lead) => (lead.campaign_id || '') === campaign);
+        if (keys.length && await queueForSync(keys)) {
+          await event('crm_auto_sync', { job_key: job.job_key, queued: keys.length });
+          void drainOutbox({}).catch((error) => event('sync_failed', { reason: error.message }));
+        }
+      }
+      const jobs = await MTK.Store.getAll('jobs');
+      if (jobs.some((entry) => ['queued', 'running'].includes(entry.status))) return;
+      const runId = (await chromeApi.storage.local.get(['run'])).run?.id || job.run_id || '';
+      const finished = jobs.filter((entry) => runId && entry.run_id === runId);
+      const collected = finished.reduce((sum, entry) => sum + Number(entry.collected || 0), 0);
+      const total = typeof MTK.Store.count === 'function' ? await MTK.Store.count('leads') : 0;
+      const phones = typeof MTK.Store.countIndexed === 'function' ? await MTK.Store.countIndexed('leads', 'phone_e164') : 0;
+      await chromeApi.notifications?.create?.(DONE_NOTIFICATION_ID, {
+        type: 'basic',
+        iconUrl: chromeApi.runtime.getURL('icons/icon128.png'),
+        title: 'MTK Collector finished',
+        message: `${finished.length || 1} search${finished.length === 1 ? '' : 'es'} done${collected ? `, ${collected} leads in this run` : ''}. ` +
+          `${total ? `${total} leads saved, ${phones} with a phone.` : ''}`.trim(),
+        priority: 1
+      });
+    } catch (error) {
+      await event('after_job_failed', { job_key: job.job_key, reason: error?.message || String(error) });
+    }
   }
   async function queueForSync(leadKeys) {
     if (!MTK.Sync?.mapsItem) return 0;
@@ -1194,6 +1250,7 @@ if (typeof importScripts === 'function') importScripts(
     await releaseWorker(tabId, fence, true);
     await event('job_done', { job_key: job.job_key, collected, reason });
     scheduleDrive(0);
+    void afterJobDone(job);
   }
 
   // --- Organic search collection (plan §3.3) -------------------------------------------
@@ -1277,6 +1334,7 @@ if (typeof importScripts === 'function') importScripts(
     await releaseWorker(tabId, fence, true);
     await event('job_done', { job_key: job.job_key, collected, reason, source: 'google_search' });
     scheduleDrive(0);
+    void afterJobDone(job);
   }
 
   async function collectSearch(tabId, job, fence) {
@@ -1948,21 +2006,7 @@ if (typeof importScripts === 'function') importScripts(
         return sendResponse({ ok: true, queued, ...drained });
       }
       if (message.type === 'SYNC_ALL') {
-        // Bulk hand-off: every lead with a usable contact channel, DNC-filtered.
-        const [leads, local] = await Promise.all([MTK.Store.getAll('leads'), chromeApi.storage.local.get(['settings'])]);
-        const dnc = local.settings?.doNotContact || [];
-        // Rows the CRM rejected stay in human review: a bulk hand-off must not resurrect
-        // them. Re-syncing a specific lead one by one stays a deliberate human decision.
-        const rejectedKeys = new Set((await MTK.Store.getAll('outbox'))
-          .filter((entry) => entry?.status === 'rejected').map((entry) => String(entry.lead_key || '')));
-        const keys = leads
-          // Organic-search staging is review-first (plan §3.3): snippet-level rows —
-          // even contactable-looking ones — never hand off to the CRM in bulk.
-          .filter((lead) => !(['google_search', 'approved_list'].includes(lead.source_kind) && lead.needs_review))
-          .filter((lead) => (lead.phone_e164 || lead.email) && !(typeof MTK.dncMatch === 'function' && MTK.dncMatch(lead, dnc)))
-          .map((lead) => String(lead.lead_key || ''))
-          .filter((key) => !rejectedKeys.has(key));
-        const queued = await queueForSync(keys);
+        const queued = await queueForSync(await bulkSyncKeys());
         const drained = await drainOutbox({ force: true });
         return sendResponse({ ok: true, queued, ...drained });
       }
