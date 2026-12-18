@@ -1,1 +1,42 @@
-[{"id": "lahore_sme", "label": "Lahore SMEs — core Maps lane", "country": "PK", "cities": ["Lahore"], "industries": ["health", "fashion", "food", "education", "commerce", "agriculture"], "pitch_variant": "product", "note": "Core acquisition lane (2026-12-15 plan): tailoring (LaraibCreative), clinics, salons, dairy (MTK Dairy), retail, education (MTK Edu), restaurants. Product pitch from industries.json per industry."}, {"id": "uk_agencies", "label": "UK boutique agencies — white-label lane", "country": "GB", "cities": ["London", "Manchester", "Birmingham", "Bradford", "Glasgow"], "industries": ["media"], "pitch_variant": "partner_angle", "note": "Boutique marketing/digital/web agencies are white-label partners, not buyers: review these in the CRM as partner prospects and use the partner angle, never the product pitch."}, {"id": "founders", "label": "UK/US founders — hand-off note", "country": "", "cities": [], "industries": [], "pitch_variant": "", "note": "Founders and indie builders are not Maps-collectible: no storefront, no reviews, no Maps listing. Use mtk-capture (LinkedIn/X prospecting) for this lane — collecting them here would only produce noise."}]
+[
+  {
+    "id": "lahore_sme",
+    "label": "Lahore SMEs",
+    "country": "PK",
+    "cities": ["Lahore"],
+    "industries": ["health", "fashion", "food", "education", "commerce", "agriculture"],
+    "keywords": ["pharmacy", "tailor", "restaurant", "school", "cosmetics shop", "dairy farm"],
+    "pitch_variant": "product",
+    "note": "Core acquisition lane (2026-12-15 plan): tailoring (LaraibCreative), clinics, salons, dairy (MTK Dairy), retail, education (MTK Edu), restaurants. Product pitch from industries.json per industry."
+  },
+  {
+    "id": "gulf_sme",
+    "label": "Gulf SMEs (Dubai, Riyadh)",
+    "country": "AE",
+    "cities": ["Dubai", "Abu Dhabi", "Riyadh", "Jeddah"],
+    "industries": ["health", "food", "realestate", "commerce", "sports"],
+    "keywords": ["dental clinic", "beauty salon", "real estate agency", "restaurant", "gym"],
+    "pitch_variant": "service",
+    "note": "Gulf lane (2026-12-18 plan): one to two hours from Lahore, English widely used, WhatsApp-first. Sell websites, booking and enquiry-to-CRM workflows. WhatsApp only with opt-in or when they wrote first; otherwise email or a call."
+  },
+  {
+    "id": "uk_agencies",
+    "label": "UK agencies (white-label)",
+    "country": "GB",
+    "cities": ["London", "Manchester", "Birmingham", "Bradford", "Glasgow"],
+    "industries": ["media"],
+    "keywords": ["web design agency", "digital marketing agency"],
+    "pitch_variant": "partner_angle",
+    "note": "Boutique marketing/digital/web agencies are white-label partners, not buyers: review these in the CRM as partner prospects and use the partner angle, never the product pitch. Needs website emails (UK is email-first)."
+  },
+  {
+    "id": "founders",
+    "label": "UK/US founders",
+    "country": "",
+    "cities": [],
+    "industries": [],
+    "keywords": [],
+    "pitch_variant": "",
+    "note": "Founders and indie builders are not Maps-collectible: no storefront, no reviews, no Maps listing. Use mtk-capture (Upwork, Reddit, LinkedIn by hand) for this lane — collecting them here would only produce noise."
+  }
+]

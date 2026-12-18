@@ -8,7 +8,7 @@ if (typeof importScripts === 'function') importScripts(
 
 (() => {
   const ALARM_NAME = 'mtk-collector-tick';
-  const VERSION = '1.3.2'; // keep in sync with manifest.json
+  const VERSION = '1.4.0'; // keep in sync with manifest.json
   const chromeApi = globalThis.chrome;
   const ownerPrefix = `worker-${crypto.randomUUID()}`;
   const bootAt = Date.now();
@@ -452,6 +452,45 @@ if (typeof importScripts === 'function') importScripts(
       .filter(narrow)
       .map((lead) => String(lead.lead_key || ''))
       .filter((key) => key && !rejectedKeys.has(key));
+  }
+  // Send-to-CRM plan (1.4.0): what a send would hand off and why the rest is held back,
+  // shown before anything is queued. Modes: 'selected' (ticked rows), 'filters' (every row
+  // matching the dashboard filters, across pages) and 'new' (eligible rows never queued).
+  // Do-not-contact and contact-less rows are never sent and rows already in the CRM are not
+  // resent. Bulk modes also hold back CRM-rejected and review-first search rows, which a
+  // person can still resend deliberately by ticking them.
+  const SYNC_SKIPS = ['already_sent', 'in_queue', 'no_contact', 'do_not_contact', 'rejected', 'review_first'];
+  function syncSkipReason(lead, badge, mode, dnc) {
+    if (typeof MTK.dncMatch === 'function' && MTK.dncMatch(lead, dnc)) return 'do_not_contact';
+    if (!(lead.phone_e164 || lead.email)) return 'no_contact';
+    const status = badge?.status || '';
+    if (status === 'sent') return 'already_sent';
+    if (mode === 'selected') return '';
+    if (status === 'rejected') return 'rejected';
+    if (['google_search', 'approved_list'].includes(lead.source_kind) && lead.needs_review) return 'review_first';
+    if (mode === 'new' && ['pending', 'failed'].includes(status)) return 'in_queue';
+    return '';
+  }
+  async function syncPlan({ mode = 'new', leadKeys = [], filters = null } = {}) {
+    const [leads, outbox, local] = await Promise.all([MTK.Store.getAll('leads'), MTK.Store.getAll('outbox'),
+      chromeApi.storage.local.get(['settings'])]);
+    const dnc = local.settings?.doNotContact || [];
+    const badges = new Map(outbox.map((entry) => [String(entry.lead_key || ''), entry]));
+    const wanted = mode === 'selected' ? new Set((leadKeys || []).map(String)) : null;
+    const query = mode === 'filters' ? MTK.pageQuery({ filters: filters || {} }).filters : null;
+    const skipped = Object.fromEntries(SYNC_SKIPS.map((reason) => [reason, 0]));
+    const keys = [];
+    let considered = 0;
+    for (const lead of leads) {
+      const key = String(lead.lead_key || '');
+      if (!key || (wanted && !wanted.has(key))) continue;
+      const badge = badges.get(key) || null;
+      if (query && !MTK.leadMatches(lead, query, dnc, badge)) continue;
+      considered += 1;
+      const reason = syncSkipReason(lead, badge, mode, dnc);
+      if (reason) skipped[reason] += 1; else keys.push(key);
+    }
+    return { mode, considered, ready: keys.length, skipped, keys };
   }
   // After each finished job (1.3.0): send its leads to the CRM when a connection is saved
   // (Settings → "Send new leads automatically", on by default), and tell the person once
@@ -2042,6 +2081,19 @@ if (typeof importScripts === 'function') importScripts(
         const drained = await drainOutbox({ force: true });
         return sendResponse({ ok: true, queued, ...drained });
       }
+      if (message.type === 'PLAN_SYNC' || message.type === 'SEND_SYNC_PLAN') {
+        const mode = ['selected', 'filters', 'new'].includes(message.mode) ? message.mode : 'new';
+        // Rebuilt on send, never trusted from the page: a stale preview cannot send a row
+        // that became do-not-contact or was sent in the meantime.
+        const { keys, ...summary } = await syncPlan({ mode, leadKeys: message.leadKeys, filters: message.filters });
+        const crm = await crmSettings();
+        const connected = Boolean(crm.baseUrl && crm.token);
+        if (message.type === 'PLAN_SYNC') return sendResponse({ ok: true, connected, ...summary });
+        if (!connected) return sendResponse({ ok: false, error: 'not_configured', connected, ...summary });
+        const queued = await queueForSync(keys);
+        const drained = queued ? await drainOutbox({ force: true }) : { sent: 0, failed: 0, rejected: 0 };
+        return sendResponse({ ...drained, ok: true, connected, queued, ...summary });
+      }
       if (message.type === 'SYNC_ALL') {
         const queued = await queueForSync(await bulkSyncKeys());
         const drained = await drainOutbox({ force: true });
@@ -2117,7 +2169,7 @@ if (typeof importScripts === 'function') importScripts(
   chromeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.target === 'offscreen') return false;
     const mutation = ['START', 'STOP', 'ADD_JOBS', 'CANCEL_JOB', 'RETRY_JOB', 'RESUME_AFTER_HUMAN',
-      'DELETE_LEAD', 'QUEUE_SYNC', 'SYNC_ALL', 'PREVIEW_IMPORT', 'CONFIRM_IMPORT'].includes(message?.type);
+      'DELETE_LEAD', 'QUEUE_SYNC', 'SYNC_ALL', 'SEND_SYNC_PLAN', 'PREVIEW_IMPORT', 'CONFIRM_IMPORT'].includes(message?.type);
     if (mutation) activeMutations += 1;
     void handleMessage(message, sender, sendResponse).finally(() => { if (mutation) activeMutations -= 1; });
     return true;

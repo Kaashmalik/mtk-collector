@@ -94,11 +94,39 @@ async function renderLatest() {
     return item;
   }));
 }
+// "Send new leads to CRM" (1.4.0): one tap for every eligible lead never sent before.
+// The count comes from the same plan the dashboard preview uses (do-not-contact, no phone
+// or email, rejected and review-first rows are held back), and the send rebuilds it.
+let sendingNew = false;
+async function renderSendNew(connected) {
+  const button = $('send-new');
+  if (!connected || sendingNew) { button.hidden = !sendingNew; return; }
+  const plan = await request('PLAN_SYNC', { mode: 'new' }).catch(() => null);
+  const ready = plan?.ok ? plan.ready : 0;
+  button.hidden = !ready;
+  button.textContent = `Send ${ready} new lead${ready === 1 ? '' : 's'} to CRM`;
+}
+async function sendNewLeads() {
+  const button = $('send-new');
+  sendingNew = true;
+  button.disabled = true;
+  button.textContent = 'Sending…';
+  const result = await request('SEND_SYNC_PLAN', { mode: 'new' }).catch((error) => ({ ok: false, error: error.message }));
+  sendingNew = false;
+  button.disabled = false;
+  const waiting = result?.ok ? Math.max(0, result.queued - (result.sent || 0) - (result.rejected || 0)) : 0;
+  $('send-status').textContent = !result?.ok
+    ? (result?.error === 'not_configured' ? 'CRM not connected. Set it up in Settings (⚙).' : `Send failed: ${result?.error || 'unknown error'}`)
+    : `Sent ${result.sent || 0} to the CRM (Raw leads)${result.rejected ? ` · ${result.rejected} rejected, see the dashboard` : ''}${waiting ? ` · ${waiting} will retry on their own` : ''}.`;
+  lastLatestAt = 0;
+  await refresh();
+}
 let lastLatestAt = 0;
 async function refresh() {
   const state = await request('GET_STATE').catch(() => null);
   if (!state?.ok) return;
   lastSettings = state.settings || {};
+  renderEmailNudge();
   const running = state.running === true;
   const guard = state.guard || {};
   lastGuard = guard;
@@ -129,6 +157,7 @@ async function refresh() {
   if (Date.now() - lastLatestAt > (running ? 4000 : 30_000)) {
     lastLatestAt = Date.now();
     await renderLatest();
+    await renderSendNew(connected && !outbox.auth_error);
   }
 }
 
@@ -186,6 +215,7 @@ function renderPlan() {
   const extra = jobs.length - Math.min(base, jobs.length);
   line.textContent = `${draft.keywords.length} type${draft.keywords.length === 1 ? '' : 's'} × ${draft.places.length} cit${draft.places.length === 1 ? 'y' : 'ies'} = ${jobs.length} search${jobs.length === 1 ? '' : 'es'}`
     + (extra > 0 ? ` (incl. ${extra} similar)` : '') + (dropped ? `. ${dropped} more left out: the limit is 40 per Start.` : '.');
+  renderEmailNudge();
 }
 function addKeywords(values) {
   let added = 0;
@@ -234,6 +264,41 @@ function takeTypedKeywords() {
   renderDraft();
   void saveDraft();
   return count;
+}
+// 1.4.0 lanes: one tap replaces the draft with that lane's business types and cities.
+function renderLanes(lanes) {
+  $('lanes').replaceChildren(...lanes.map((lane) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'preset';
+    button.textContent = lane.label;
+    button.title = lane.note || lane.label;
+    button.addEventListener('click', () => {
+      const plan = MTK.laneDraft(lane, locations.cities);
+      $('lane-note').hidden = false;
+      $('lane-note').textContent = plan.note;
+      if (!plan.collectible) return; // the founders lane is a hand-off note only
+      draft.keywords = [];
+      draft.places = [];
+      addKeywords(plan.keywords);
+      for (const place of plan.places) addPlace(place);
+      renderDraft();
+      void saveDraft();
+    });
+    return button;
+  }));
+}
+// Email-first countries (UK/US/CA) need the website lookup, which needs a host permission the
+// person grants with a click here (or in Settings). WhatsApp-first countries never show it.
+function renderEmailNudge() {
+  const show = MTK.needsWebsiteEmails(draft.places, locations.countries) && lastSettings.websiteEnrichment !== true;
+  $('email-nudge').hidden = !show;
+}
+async function turnOnWebsiteEmails() {
+  const granted = await chrome.permissions.contains({ origins: ['https://*/*'] }) || await chrome.permissions.request({ origins: ['https://*/*'] });
+  if (granted) await saveSettings({ websiteEnrichment: true });
+  $('queue-status').textContent = granted ? 'Website emails are on: each new lead’s own site is checked for a published email.' : 'Not turned on: Chrome permission was declined.';
+  await refresh();
 }
 function renderPresets(industries) {
   $('presets').replaceChildren(...industries
@@ -339,6 +404,7 @@ async function startSearches() {
   try { locations = await (await fetch(chrome.runtime.getURL('config/locations.json'))).json(); } catch (_) { /* keep defaults */ }
   try { packs = (await (await fetch(chrome.runtime.getURL('config/packs.json'))).json()).packs || []; } catch (_) { packs = []; }
   try { renderPresets(await (await fetch(chrome.runtime.getURL('config/industries.json'))).json()); } catch (_) { /* chips are optional */ }
+  try { renderLanes(await (await fetch(chrome.runtime.getURL('config/campaigns.json'))).json()); } catch (_) { /* lanes are optional */ }
   renderCitySelect();
   const stored = (await chrome.storage.local.get(['settings'])).settings || {};
   lastSettings = stored;
@@ -355,11 +421,13 @@ async function startSearches() {
 })();
 
 startButton.addEventListener('click', () => void startSearches());
+$('email-nudge-on').addEventListener('click', () => void turnOnWebsiteEmails());
 stopButton.addEventListener('click', async () => { await request('STOP'); await refresh(); });
 $('tabs').addEventListener('change', () => void saveSettings({ maxTabs: Number($('tabs').value) || 2 }));
 $('resume-block').addEventListener('click', async () => { await request('RESUME_AFTER_HUMAN'); await refresh(); });
 $('go-to-block').addEventListener('click', () => void request('GO_TO_BLOCKED_TAB'));
 for (const id of ['open-dashboard', 'open-dashboard-2']) $(id).addEventListener('click', () => { window.open(chrome.runtime.getURL('dashboard.html'), '_blank'); });
+$('send-new').addEventListener('click', () => void sendNewLeads());
 $('open-settings').addEventListener('click', () => { window.open(chrome.runtime.getURL('settings.html'), '_blank'); });
 $('export-csv').addEventListener('click', async () => {
   const result = await request('EXPORT_CSV', { includeUnverified: false });

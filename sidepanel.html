@@ -23,6 +23,8 @@
 
     <section aria-labelledby="find-heading">
       <h2 id="find-heading">Find businesses</h2>
+      <div id="lanes" class="presets lanes" aria-label="Acquisition lanes: tap to fill types and cities"></div>
+      <p id="lane-note" class="muted hint" hidden></p>
       <label for="kw-input">Business types</label>
       <div class="chipbox" id="kw-box">
         <ul id="kw-chips" class="chips" aria-label="Chosen business types"></ul>
@@ -42,6 +44,10 @@
         <button id="other-city-add" type="button">Add</button>
       </div>
       <p id="plan-line" class="muted" aria-live="polite"></p>
+      <div id="email-nudge" class="nudge" hidden>
+        <p>UK, US and Canada leads are email-first, and emails only come from each business’s own website.</p>
+        <button id="email-nudge-on" type="button">Turn on website emails</button>
+      </div>
       <div class="row">
         <label>How many per search <input id="target" type="number" min="1" max="300" step="1" value="60" list="target-sizes"></label>
         <datalist id="target-sizes"><option value="30"></option><option value="60"></option><option value="100"></option><option value="200"></option><option value="300"></option></datalist>
@@ -70,7 +76,11 @@
       <ul id="latest" class="latest"><li class="muted">Leads appear here as they are found.</li></ul>
       <div class="actions"><button id="export-csv" type="button" class="ghost">Export CSV</button><button id="open-dashboard-2" type="button" class="ghost">See all</button></div>
       <p id="export-status" class="muted" aria-live="polite"></p>
-      <p id="crm-line" class="muted"></p>
+      <div class="crm-row">
+        <p id="crm-line" class="muted"></p>
+        <button id="send-new" type="button" hidden>Send new leads to CRM</button>
+      </div>
+      <p id="send-status" class="muted" aria-live="polite"></p>
     </section>
   </main>
   <script src="lib/normalize.js"></script>

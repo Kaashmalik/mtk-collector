@@ -76,3 +76,11 @@ button.danger { background: var(--red); color: #fff; }
 .other-city { display: grid; grid-template-columns: 1fr auto auto; gap: 6px; margin-top: 6px; }
 .other-city select { width: auto; max-width: 150px; }
 #plan-line { margin: 8px 0 4px; font-weight: 600; color: var(--text); }
+.lanes .preset { font-weight: 600; }
+.nudge { margin: 6px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--accent-soft); }
+.nudge p { margin: 0 0 6px; font-size: 12px; }
+
+/* 1.4.0: Send new leads to CRM */
+.crm-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+.crm-row p { margin: 0; }
+

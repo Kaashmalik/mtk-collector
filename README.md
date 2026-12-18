@@ -4,7 +4,7 @@
 
 MTK Collector runs in the user's Chrome profile, stores records locally in IndexedDB, and never talks to any paid API. It is built for careful, human-supervised use: no API keys, no proxies, no stealth, and no automated challenge solving — a detected block always pauses for a human.
 
-> **Project status:** v1.3.0: Eclair-speed collection with automatic slow-down, a detail tab for place pages, a one-field side panel and a Settings page ([plan](docs/2026-12-18-SPEED-AND-SIMPLE-PANEL-PLAN.md)). Earlier: v1.1.0. Phases A–E of the v2 plan ([MTK_COLLECTOR_V2_PLAN.md](MTK_COLLECTOR_V2_PLAN.md)) are implemented, plus the Eclair-verified **Maps feed loop** (v1.1.0): collection drives the real `google.com/maps/search` feed from the service worker — extract before scrolling, scroll the feed container, never the window. Live Chrome pilot validation remains pending manual runs (see *Roadmap*).
+> **Project status:** v1.4.0: one-tap **acquisition lanes** in the side panel (Lahore SMEs, Gulf SMEs, UK agencies, founders hand-off) and a prompt to turn on website emails for email-first countries (UK, US, Canada). v1.3.0: Eclair-speed collection with automatic slow-down, a detail tab for place pages, a one-field side panel and a Settings page ([plan](docs/2026-12-18-SPEED-AND-SIMPLE-PANEL-PLAN.md)). Earlier: v1.1.0. Phases A–E of the v2 plan ([MTK_COLLECTOR_V2_PLAN.md](MTK_COLLECTOR_V2_PLAN.md)) are implemented, plus the Eclair-verified **Maps feed loop** (v1.1.0): collection drives the real `google.com/maps/search` feed from the service worker — extract before scrolling, scroll the feed container, never the window. Live Chrome pilot validation remains pending manual runs (see *Roadmap*).
 
 The dated [lead-engine upgrade plan](docs/2026-12-16-MTKCODEX-LEAD-ENGINE-PLAN.md#155-implementation-log) now has extension-side Phase 1 correctness/data-safety changes Phase 2 durable-engine changes (run fencing, per-commit daily cap, restart reconciliation) and Phase 3 enrichment changes (bounded website queue with cache and retries, final-extraction readiness, branch-safe identity), each with regression tests. Real Chrome acceptance and CRM-side work remain pending; this is not a new release.
 
@@ -23,18 +23,22 @@ The dated [lead-engine upgrade plan](docs/2026-12-16-MTKCODEX-LEAD-ENGINE-PLAN.m
 No secrets ship with the extension. Each person pastes their own **capture token** (CRM: Admin → Raw leads → Capture tokens) and the CRM address on the Settings page (⚙ in the side panel):
 
 - **Test** does a `GET /api/capture` handshake and shows who the token belongs to.
-- **Send to CRM** (dashboard, per selection) or **Sync all leads now** (Settings) queues leads, and each finished search queues its own leads automatically (1.3.0), into a local outbox and drains it in batches of ≤10 to `POST /api/capture`.
+- **Send to CRM** (1.4.0) always previews first: how many leads go and how many are held back, with the reason (already in the CRM, no phone or email, do-not-contact, rejected before, search rows awaiting review). Dashboard: **Send N selected to CRM** or **Send all matching filters** (every page, exactly what the filters show), then one **Send** button and a link to Raw leads. Side panel: **Send N new leads to CRM** for everything never sent. The send re-checks the plan, so a stale preview cannot send a lead that became do-not-contact.
+- **Sync all leads now** (Settings) queues leads, and each finished search queues its own leads automatically (1.3.0), into a local outbox and drains it in batches of ≤10 to `POST /api/capture`.
 - `client_ref` = the collector's `lead_key`, so **resending the same lead is a no-op upsert** — on both sides.
 - Failures back off exponentially (5 min → 12 h cap; a 429 doubles the wait); a 401/403 parks entries as `auth_error` until the human fixes the token. Payloads are snapshotted at queue time, and re-queueing never resets the backoff ladder.
 - Leads land in the CRM's **Admin → Raw leads** as Maps rows (tier/score/rating carried as collected facts, review-first) — never straight into `leads`, and WhatsApp sending stays CRM-side.
 
 ## 🌍 Market and campaign configuration
 
-Six country codes and 24 cities ([config/locations.json](config/locations.json)): 🇵🇰 Pakistan, 🇦🇪 UAE, 🇸🇦 Saudi Arabia, 🇬🇧 UK, 🇺🇸 US, 🇨🇦 Canada. [config/campaigns.json](config/campaigns.json) encodes the three acquisition lanes as presets:
+Six country codes and 24 cities ([config/locations.json](config/locations.json)): 🇵🇰 Pakistan, 🇦🇪 UAE, 🇸🇦 Saudi Arabia, 🇬🇧 UK, 🇺🇸 US, 🇨🇦 Canada. [config/campaigns.json](config/campaigns.json) encodes the four acquisition lanes. Since 1.4.0 they are buttons at the top of the side panel: one tap fills that lane's business types and cities (unknown city names are dropped, never guessed).
 
-1. **Lahore SMEs** — the core Maps lane (health, fashion, food, education, commerce, agriculture).
-2. **UK boutique agencies** — white-label *partner* prospects; reviewed with the partner angle, never the product pitch.
-3. **UK/US founders** — not Maps-collectible by nature; the panel shows a hand-off note pointing to mtk-capture instead of pretending Maps can find them.
+1. **Lahore SMEs** — the core Maps lane (pharmacy, tailor, restaurant, school, cosmetics shop, dairy farm).
+2. **Gulf SMEs** — Dubai, Abu Dhabi, Riyadh, Jeddah (dental clinic, beauty salon, real estate agency, restaurant, gym). WhatsApp-first markets, but WhatsApp only with opt-in or when they wrote first.
+3. **UK agencies** — white-label *partner* prospects (web design / digital marketing agencies); reviewed with the partner angle, never the product pitch. The CRM tags them `lane:agencies`.
+4. **UK/US founders** — not Maps-collectible by nature; the button only shows a hand-off note pointing to MTK Capture.
+
+**Website emails:** UK, US and Canada are email-first (`whatsapp_primary: false` in locations.json), and a published email only comes from the business's own website. When the chosen cities include one of them and website lookups are off, the panel shows **Turn on website emails**, which asks Chrome for the optional host permission (the same switch as in Settings).
 
 ## 🛡️ Safety and collection limits
 

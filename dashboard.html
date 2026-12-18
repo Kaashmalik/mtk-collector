@@ -68,11 +68,19 @@
       <div class="table-actions">
         <button id="export-all" type="button">Export all (gated)</button>
         <button id="export-selected" type="button" disabled>Export selected</button>
-        <button id="send-crm" type="button" class="ghost" disabled>Send to CRM</button>
+        <span class="crm-actions" role="group" aria-label="Send to CRM">
+          <button id="send-crm" type="button" disabled title="Tick rows first">Send selected to CRM</button>
+          <button id="send-crm-filtered" type="button" class="ghost" title="Every lead that matches the filters above, on all pages">Send all matching filters</button>
+        </span>
         <button id="copy-table" type="button">Copy current page</button>
         <span id="table-info" class="muted"></span>
       </div>
       <p id="table-status" role="status" aria-live="polite"></p>
+      <div id="crm-preview" class="crm-preview" role="region" aria-label="Send to CRM preview" hidden>
+        <p id="crm-preview-title" class="crm-preview-title"></p>
+        <ul id="crm-preview-skips" class="crm-skips"></ul>
+        <div class="actions"><button id="crm-confirm" type="button">Send</button><button id="crm-cancel" type="button" class="ghost">Cancel</button><a id="crm-open" class="ghost-link" target="_blank" rel="noopener" hidden>Open Raw leads in the CRM ↗</a><button id="crm-settings" type="button" class="ghost" hidden>Connect the CRM in Settings</button></div>
+      </div>
       <div id="export-preview" hidden><p id="export-preview-text"></p><button id="export-confirm" type="button">Download this scope</button><button id="export-cancel" type="button">Cancel</button></div>
       <div class="table-wrap">
         <table>

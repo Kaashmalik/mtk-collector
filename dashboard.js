@@ -210,7 +210,8 @@ function updateSelectionUi() {
   button.textContent = `Export selected (${state.selected.size})`;
   const crm = $id('send-crm');
   crm.disabled = state.selected.size === 0;
-  crm.textContent = `Send to CRM (${state.selected.size})`;
+  crm.textContent = state.selected.size ? `Send ${state.selected.size} selected to CRM` : 'Send selected to CRM';
+  crm.title = state.selected.size ? 'Shows what will be sent before anything goes' : 'Tick rows first';
   $id('check-all').checked = state.filtered.length > 0 && state.filtered.every((lead) => state.selected.has(lead.lead_key));
 }
 // CRM sync badge from the outbox entry (payload-free) — one chip state per status.
@@ -402,15 +403,69 @@ async function exportAll() {
   const result = await request('EXPORT_CSV');
   $id('table-status').textContent = result?.ok ? `CSV download started (${result.rows} eligible rows).` : `Export failed: ${result?.error || 'unknown error'}`;
 }
-async function sendSelectedToCrm() {
-  const keys = [...state.selected];
-  if (!keys.length) return;
-  const result = await request('QUEUE_SYNC', { leadKeys: keys });
-  $id('table-status').textContent = result?.ok
-    ? `Queued ${result.queued} leads · sent ${result.sent}${result.failed ? ` · ${result.failed} failed (will retry with backoff)` : ''}. They appear in Admin → Raw leads.`
-    : `Send failed: ${result?.error || 'configure the CRM connection in the sidepanel first'}`;
-  if (result?.ok) { await loadState(); await loadLeads(); }
+// Send to CRM (1.4.0): preview first (how many go, how many are held back and why), then
+// one confirm. The background rebuilds the plan on confirm, so the preview cannot go stale.
+const SKIP_TEXT = {
+  already_sent: 'already in the CRM',
+  in_queue: 'already waiting to send',
+  no_contact: 'no phone or email',
+  do_not_contact: 'on your do-not-contact list',
+  rejected: 'rejected by the CRM before (tick them to resend)',
+  review_first: 'search results that need your review first (tick them to send)'
+};
+let pendingSend = null;
+const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+function crmPlanRequest(mode) {
+  return mode === 'selected' ? { mode, leadKeys: [...state.selected] } : { mode, filters: readFilters() };
 }
+function showCrmPreview(plan, mode) {
+  const scope = mode === 'selected' ? `of ${plural(plan.considered, 'selected lead')}` : `of ${plural(plan.considered, 'lead')} matching the filters`;
+  $id('crm-preview-title').textContent = !plan.connected ? 'The CRM is not connected yet.'
+    : plan.ready ? `${plural(plan.ready, 'lead')} ready to send ${scope}.`
+      : `Nothing new to send ${scope}.`;
+  $id('crm-preview-skips').replaceChildren(...Object.entries(plan.skipped || {}).filter(([, count]) => count > 0)
+    .map(([reason, count]) => Object.assign(document.createElement('li'), { textContent: `${count} skipped: ${SKIP_TEXT[reason] || reason}` })));
+  const confirm = $id('crm-confirm');
+  confirm.hidden = !plan.connected || !plan.ready;
+  confirm.disabled = false;
+  confirm.textContent = `Send ${plural(plan.ready, 'lead')}`;
+  $id('crm-settings').hidden = plan.connected;
+  $id('crm-open').hidden = true;
+  $id('crm-cancel').textContent = confirm.hidden ? 'Close' : 'Cancel';
+  $id('crm-preview').hidden = false;
+  (confirm.hidden ? $id(plan.connected ? 'crm-cancel' : 'crm-settings') : confirm).focus();
+}
+async function previewCrmSend(mode) {
+  if (mode === 'selected' && !state.selected.size) return;
+  $id('export-preview').hidden = true;
+  const plan = await request('PLAN_SYNC', crmPlanRequest(mode));
+  if (!plan?.ok) { $id('table-status').textContent = `Could not check what to send: ${plan?.error || 'unknown error'}`; return; }
+  pendingSend = mode;
+  showCrmPreview(plan, mode);
+}
+async function confirmCrmSend() {
+  if (!pendingSend) return;
+  const confirm = $id('crm-confirm');
+  confirm.disabled = true;
+  confirm.textContent = 'Sending…';
+  const result = await request('SEND_SYNC_PLAN', crmPlanRequest(pendingSend));
+  pendingSend = null;
+  confirm.hidden = true;
+  $id('crm-cancel').textContent = 'Close';
+  if (!result?.ok) {
+    $id('crm-preview-title').textContent = result?.error === 'not_configured' ? 'The CRM is not connected yet.' : `Send failed: ${result?.error || 'unknown error'}`;
+    $id('crm-settings').hidden = result?.error !== 'not_configured';
+    return;
+  }
+  const waiting = Math.max(0, result.queued - (result.sent || 0) - (result.rejected || 0));
+  $id('crm-preview-title').textContent = `Sent ${plural(result.sent || 0, 'lead')} to the CRM.`
+    + (result.rejected ? ` ${result.rejected} rejected: filter Delivery → Rejected to see why.` : '')
+    + (waiting ? ` ${waiting} still waiting: they retry on their own (if the token was rejected, fix it in Settings).` : '');
+  if (state.crmReviewUrl) { $id('crm-open').href = state.crmReviewUrl; $id('crm-open').hidden = false; }
+  state.selected.clear();
+  await loadState(); await loadLeads();
+}
+function closeCrmPreview() { $id('crm-preview').hidden = true; pendingSend = null; }
 function copyTable() {
   const headers = ['name', 'city', 'category', 'phone_e164', 'website', 'lead_tier', 'lead_score', 'review_count', 'last_seen'];
   const lines = [headers.join('\t')];
@@ -486,7 +541,12 @@ async function previewExport(selected) {
   $id('export-confirm').focus();
 }
 $id('export-selected').addEventListener('click', () => void previewExport(true));
-$id('send-crm').addEventListener('click', () => void sendSelectedToCrm());
+$id('send-crm').addEventListener('click', () => void previewCrmSend('selected'));
+$id('send-crm-filtered').addEventListener('click', () => void previewCrmSend('filters'));
+$id('crm-confirm').addEventListener('click', () => void confirmCrmSend());
+$id('crm-cancel').addEventListener('click', closeCrmPreview);
+$id('crm-settings').addEventListener('click', () => { window.open(chrome.runtime.getURL('settings.html'), '_blank'); });
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !$id('crm-preview').hidden) closeCrmPreview(); });
 $id('export-all').addEventListener('click', () => void previewExport(false));
 $id('export-cancel').addEventListener('click', () => { $id('export-preview').hidden = true; pendingExport = null; });
 $id('export-confirm').addEventListener('click', async () => {

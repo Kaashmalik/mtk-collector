@@ -18,6 +18,13 @@ button { min-height: 40px; padding: 5px 14px; border: 0; border-radius: 6px; col
 .icon { width: 18px; height: 18px; vertical-align: middle; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 70vh; overflow: auto; }
 #table-status, #export-preview { padding: 8px 14px; }
+.crm-actions { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.crm-preview { margin: 8px 14px; padding: 12px 14px; border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 8px; background: var(--accent-soft); }
+.crm-preview .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.crm-preview-title { margin: 0 0 4px; font-weight: 600; }
+.crm-skips { margin: 0; padding-left: 18px; font-size: 13px; }
+.crm-skips:empty { display: none; }
+.ghost-link { color: var(--accent); font-weight: 600; }
 .open-evidence, th button { color: var(--accent); background: transparent; padding: 4px; }
 :root[data-theme='dark'] .open-evidence, :root[data-theme='dark'] th button { color: var(--accent); }
 button:disabled { background: var(--muted); cursor: default; }

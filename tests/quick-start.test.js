@@ -68,6 +68,27 @@ test('several business types × several cities become one search each, deduped a
   assert.equal(MTK.planJobs([], places).jobs.length, 0);
 });
 
+test('a lane fills its business types and known cities; the founders lane is a note only', () => {
+  const lanes = config('campaigns.json');
+  const gulf = MTK.laneDraft(lanes.find((lane) => lane.id === 'gulf_sme'), cities);
+  assert.equal(gulf.collectible, true);
+  assert.deepEqual([...gulf.places.map((place) => place.cc)].sort(), ['AE', 'AE', 'SA', 'SA']);
+  assert.ok(gulf.keywords.includes('dental clinic'));
+  const founders = MTK.laneDraft(lanes.find((lane) => lane.id === 'founders'), cities);
+  assert.equal(founders.collectible, false);
+  assert.match(founders.note, /mtk-capture/);
+  const unknown = MTK.laneDraft({ keywords: ['x'], cities: ['Atlantis', 'Lahore', 'Lahore'] }, cities);
+  assert.deepEqual([...unknown.places.map((place) => place.name)], ['Lahore'], 'unknown cities are dropped, repeats merged');
+  assert.equal(MTK.laneDraft(null, cities).collectible, false);
+});
+
+test('email-first countries ask for website emails; WhatsApp-first ones do not', () => {
+  assert.equal(MTK.needsWebsiteEmails([{ name: 'London', cc: 'GB' }], countries), true);
+  assert.equal(MTK.needsWebsiteEmails([{ name: 'Toronto', cc: 'ca' }], countries), true);
+  assert.equal(MTK.needsWebsiteEmails([{ name: 'Lahore', cc: 'PK' }, { name: 'Dubai', cc: 'AE' }], countries), false);
+  assert.equal(MTK.needsWebsiteEmails([], countries), false);
+});
+
 test('typed business types split on commas, semicolons and new lines', () => {
   assert.deepEqual([...MTK.splitKeywords(' dentist, dental clinic ;orthodontist\n\n ')], ['dentist', 'dental clinic', 'orthodontist']);
   assert.deepEqual([...MTK.splitKeywords('')], []);

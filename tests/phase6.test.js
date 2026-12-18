@@ -121,7 +121,7 @@ test('send to CRM queues, batches at 10, marks sent, and resends are no-ops by c
   assert.equal(testResult.email, 'kashif@mtkcodex.tech');
   assert.equal(testResult.latestVersion, '3.7.0');
   assert.equal(fetchLog[0].options.headers.Authorization, 'Bearer mtkc_test');
-  assert.equal(fetchLog[0].options.headers['X-MTK-Capture-Version'], '1.3.2');
+  assert.equal(fetchLog[0].options.headers['X-MTK-Capture-Version'], '1.4.0');
   // 25 leads → three batches of 10/10/5.
   const keys = [];
   for (let index = 0; index < 25; index += 1) {
@@ -218,17 +218,22 @@ test('SYNC_ALL queues only contactable, non-DNC leads and reports them through G
   assert.equal(listed.outbox.every((entry) => !('payload' in entry)), true, 'payloads never reach the dashboard');
 });
 
-test('campaigns config carries the three acquisition lanes with valid industry references', () => {
+test('campaigns config carries the four acquisition lanes with valid industry and city references', () => {
   const campaigns = JSON.parse(fs.readFileSync(path.join(root, 'config/campaigns.json'), 'utf8'));
   const industries = JSON.parse(fs.readFileSync(path.join(root, 'config/industries.json'), 'utf8'));
+  const { cities } = JSON.parse(fs.readFileSync(path.join(root, 'config/locations.json'), 'utf8'));
   const ids = new Set(industries.map((industry) => industry.id));
-  assert.equal(campaigns.length, 3);
+  const cityNames = new Set(cities.map((city) => city.name));
+  assert.equal(campaigns.length, 4);
   const byId = new Map(campaigns.map((campaign) => [campaign.id, campaign]));
-  assert.deepEqual([...byId.keys()].sort(), ['founders', 'lahore_sme', 'uk_agencies']);
-  for (const lane of ['lahore_sme', 'uk_agencies']) {
+  assert.deepEqual([...byId.keys()].sort(), ['founders', 'gulf_sme', 'lahore_sme', 'uk_agencies']);
+  for (const lane of ['lahore_sme', 'gulf_sme', 'uk_agencies']) {
     for (const id of byId.get(lane).industries) assert.ok(ids.has(id), `lane ${lane} references unknown industry ${id}`);
+    for (const name of byId.get(lane).cities) assert.ok(cityNames.has(name), `lane ${lane} references unknown city ${name}`);
+    assert.ok(byId.get(lane).keywords.length > 0, `lane ${lane} needs search keywords`);
   }
   assert.equal(byId.get('founders').industries.length, 0, 'the founders lane ships a hand-off note, not keywords');
+  assert.equal(byId.get('founders').keywords.length, 0);
   assert.match(byId.get('founders').note, /mtk-capture/);
   assert.equal(byId.get('uk_agencies').pitch_variant, 'partner_angle');
   assert.equal(byId.get('lahore_sme').country, 'PK');
