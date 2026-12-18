@@ -33,7 +33,7 @@ test('heat rises on a warning, cools after five clean steps, and stays within 0-
   assert.deepEqual({ ...MTK.paceBounds('step', 99) }, { ...MTK.paceBounds('step', 3) }, 'out-of-range heat is clamped');
 });
 
-function setup({ readPlace, count = 2 }) {
+function setup({ readPlace, count = 2, duplicate = null }) {
   const fake = createChrome();
   const data = { jobs: [{ job_key: 'k1', keyword: 'dentist', city: 'Lahore', cc: 'PK', status: 'running', target: 10, collected: 0, page: 1, lease_owner: 'w' }], events: [], leads: [] };
   const events = [];
@@ -54,7 +54,7 @@ function setup({ readPlace, count = 2 }) {
       },
       async updateJob(jobKey, changes) { const job = data.jobs.find((entry) => entry.job_key === jobKey); if (job) Object.assign(job, changes); return job; },
       async saveCheckpoint(jobKey, checkpoint) { return { job_key: jobKey, ...checkpoint }; },
-      async findDuplicate() { return null; },
+      async findDuplicate(record) { return duplicate ? duplicate(record) : null; },
       async addEvent(event) { events.push(event); },
       async claimNextJob() { return null; }
     }
@@ -156,3 +156,20 @@ for (const [chosen, expected] of [[1, 1], [3, 3], [9, 3]]) {
     assert.equal(tabs, expected);
   });
 }
+
+test('a place checked in the last 30 days is not reopened and stays fresh', async () => {
+  const checked = new Date(Date.now() - 2 * 86400_000).toISOString();
+  const { fake, data, sent } = setup({
+    count: 1,
+    readPlace: () => ({ ok: false, error: 'should_not_be_called' }),
+    duplicate: (record) => ({ lead_key: `pid:${record.place_id}`, place_id: record.place_id, stages: { panel: 'done' }, freshness: 'fresh', last_verified_at: checked })
+  });
+  const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/maps/search/dentist+in+Lahore' });
+  await fake.chrome.storage.local.set({ running: true, workers: [{ tabId: tab.id, job_key: 'k1', owner: 'w', nextActionAt: 0 }] });
+  const listener = fake.chrome.runtime.onMessage.listeners()[0];
+  await new Promise((resolve) => listener({ type: 'PAGE_READY' }, { tab: { id: tab.id } }, resolve));
+  await until(() => data.jobs[0].status === 'done');
+  assert.equal(sent.some((entry) => entry.type === 'READ_PLACE' || entry.type === 'READ_PANEL'), false, 'no detail read for a known place');
+  assert.equal(data.leads[0].freshness, 'fresh');
+  assert.equal(data.leads[0].last_verified_at, checked);
+});

@@ -26,9 +26,9 @@ Goal: collect as fast as Eclair, stay accurate, and make the side panel one fiel
 - [x] **6. Simple side panel**: one-field start ("dentists in Lahore"), chips, How many, Live tab
       rows, Latest leads, Settings page for everything else; from-country auto from timezone.
 - [ ] **2. Multi-tab**: tab-count setting (1–3, default 2) ✓ done with phase 6; tidy worker windows/tab group.
-- [ ] **3. Robustness**: recover-before-pause ladder (re-scroll, reload, reopen) for
+- [x] **3. Robustness**: recover-before-pause ladder (re-scroll, reload, reopen) for
       not-ready/stuck/hidden.
-- [ ] **4. Accuracy**: skip places already collected in earlier jobs before opening them;
+- [x] **4. Accuracy**: skip places already collected in earlier jobs before opening them;
       per-lead quality badge (complete / partial / review).
 - [ ] **5. Automation**: auto-expand related searches from packs, auto CRM sync when connected,
       finish notification with counts.
@@ -37,3 +37,4 @@ Goal: collect as fast as Eclair, stay accurate, and make the side panel one fiel
 ## Log
 - 2026-12-18: Phase 1 shipped (1.3.0 in progress). 184 tests pass.
 - 2026-12-18: Phase 6 shipped: three-card panel, settings.html, `parseQuickQuery`/`relatedKeywords`/`quickJobs`/`countryFromTimezone` in lib/queue.js, `settings.maxTabs` honoured. 191 tests pass.
+- 2026-12-18: Phases 3 and 4 shipped: two automatic reloads before a pause; places checked in the last 30 days are not reopened and keep `fresh`. 193 tests pass.

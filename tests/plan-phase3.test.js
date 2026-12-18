@@ -222,7 +222,7 @@ test('P3: the end-of-list marker gets one final extraction before the job is don
 
 test('P3: a feed stuck on its loading spinner pauses for diagnosis instead of finishing', async () => {
   const world = engine();
-  const tab = await running(world);
+  const tab = await running(world, { jobExtra: { recoveries: 2 } });
   world.fake.chrome.tabs.sendMessage = feed(() => page([card('a', 0)], { loading: true }),
     () => ({ ok: true, feedReady: true, feedHeight: 100, reachedEnd: false, loading: true }));
   await send(world.handler, { type: 'PAGE_READY' }, { tab });

@@ -905,6 +905,8 @@ if (typeof importScripts === 'function') importScripts(
   const PANELS_PER_STEP = 8;  // panel reads between extraction and the next scroll
   const FEED_LOADING_LIMIT = 6; // steps of spinner without progress before a diagnostic pause
   const FEED_STALL_LIMIT = 3;   // steps where the list could not move (hidden tab or stuck box) before a pause
+  const FEED_RECOVERIES = 2;    // automatic reloads of a stuck search before it pauses for a person
+  const PANEL_REUSE_MS = 30 * 24 * 3600_000; // a place checked this recently is not reopened
 
   // Shapes and saves the records from one feed step exactly like the old per-page
   // path: country context, confidence, phone parsing, dedupe, provenance.
@@ -931,8 +933,17 @@ if (typeof importScripts === 'function') importScripts(
         record.phone_type = parsedPhone.type;
       }
       const duplicate = await MTK.Store.findDuplicate(record);
-      if (duplicate) record.lead_key = duplicate.lead_key;
-      else {
+      if (duplicate) {
+        record.lead_key = duplicate.lead_key;
+        // Seen again in a later job: a place page checked in the last 30 days is not
+        // opened again, and a card re-read must not downgrade it to 'unverified'.
+        const verifiedAt = Date.parse(duplicate.last_verified_at || '') || 0;
+        if (duplicate.stages?.panel === 'done' && Date.now() - verifiedAt < PANEL_REUSE_MS) {
+          record.stages = { ...(record.stages || {}), panel: 'done' };
+          record.freshness = duplicate.freshness || 'fresh';
+          record.last_verified_at = duplicate.last_verified_at;
+        }
+      } else {
         record.lead_key = await MTK.leadKey(record);
         // Another branch sharing this phone/website is a relationship to review, not a merge.
         const related = typeof MTK.Store.findRelated === 'function' ? await MTK.Store.findRelated(record) : [];
@@ -1416,6 +1427,21 @@ if (typeof importScripts === 'function') importScripts(
       if (pace.heat !== before) await event('pace_slower', { job_key: job.job_key, heat: pace.heat, reason });
     };
     lane.heat = pace.heat;
+    // Recover before pausing (1.3.0): a list that never appears, keeps spinning or stops
+    // moving is reloaded up to FEED_RECOVERIES times. The reload lands back in scanTab
+    // through the tab's "complete" event (or the next alarm), resuming from the saved
+    // step count; dedupe skips what was already saved. Returns true when it reloaded.
+    const recover = async (reason) => {
+      const attempts = Number(job.recoveries || 0);
+      if (attempts >= FEED_RECOVERIES) return false;
+      if (!(await updateOwned(fence, { recoveries: attempts + 1, page: steps, feed_steps: steps, last_error: '' }))) return true;
+      await event('feed_recovering', { job_key: job.job_key, reason, attempt: attempts + 1 });
+      if (reason === 'feed_tab_hidden') await revealWorkerTab(tabId);
+      await warmUp(reason);
+      if (!(await mayAct(tabId, fence))) return true;
+      await chromeApi.tabs.update(tabId, { url: searchUrl(job) }).catch(() => {});
+      return true;
+    };
     while (true) {
       // STOP is honored between every step; already-saved records are kept.
       if (!(await mayAct(tabId, fence))) return;
@@ -1435,6 +1461,7 @@ if (typeof importScripts === 'function') importScripts(
       if (!response.feedReady || (!everCards && !Number(response.cardCount || 0) && !response.noResults)) {
         notReadyTries += 1;
         if (notReadyTries >= FEED_READY_TRIES) {
+          if (await recover('feed_not_ready')) return;
           if (!(await updateOwned(fence, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, last_error: 'feed_not_ready' }))) return;
           await releaseWorker(tabId, fence);
           await event('parser_drift', { job_key: job.job_key, card_count: 0, reason: 'feed_not_ready' });
@@ -1528,6 +1555,7 @@ if (typeof importScripts === 'function') importScripts(
       const loading = Boolean(scroll.loading || response.loading);
       loadingStreak = loading && saved.added === 0 ? loadingStreak + 1 : 0;
       if (loadingStreak >= FEED_LOADING_LIMIT) {
+        if (await recover('feed_stuck_loading')) return;
         if (!(await updateOwned(fence, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, page: steps, feed_steps: steps, last_error: 'feed_stuck_loading' }))) return;
         await releaseWorker(tabId, fence);
         await event('parser_drift', { job_key: job.job_key, card_count: response.cardCount || 0, reason: 'feed_stuck_loading' });
@@ -1544,6 +1572,7 @@ if (typeof importScripts === 'function') importScripts(
         if (hidden && stalls === 1) await revealWorkerTab(tabId);
         if (stalls >= FEED_STALL_LIMIT) {
           const reason = hidden ? 'feed_tab_hidden' : 'feed_scroll_stuck';
+          if (await recover(reason)) return;
           if (!(await updateOwned(fence, { status: 'paused', lease_owner: '', lease_expires_at: 0, active_tab_id: tabId, page: steps, feed_steps: steps, last_error: reason }))) return;
           await releaseWorker(tabId, fence);
           await event(reason, { job_key: job.job_key, card_count: response.cardCount || 0, scroll_top: Number(scroll.scrollTop || 0), scrollable: scroll.scrollable !== false });
@@ -1567,6 +1596,7 @@ if (typeof importScripts === 'function') importScripts(
       if (!(await updateOwned(fence, { page: steps, feed_steps: steps, next_action_at: nextActionAt,
         lease_expires_at: Math.max(Date.now(), nextActionAt) + 120_000,
         panel_streak: pacing ? pacing.streak : panelStreak, pace_heat: pace.heat,
+        ...(saved.added > 0 && Number(job.recoveries || 0) ? { recoveries: 0 } : {}),
         panel_streak_limit: pacing?.cooldown && typeof MTK.newPanelLimit === 'function' ? MTK.newPanelLimit() : panelLimit }))) return;
       if (pacing?.cooldown) {
         await lane.drain();

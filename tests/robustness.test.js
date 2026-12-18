@@ -54,7 +54,7 @@ const step = (id) => ({ feedReady: true, reachedEnd: false, cardCount: 1, record
 
 test('a Maps list that stops growing in a hidden tab pauses with a reason instead of finishing', async () => {
   const world = engine();
-  const tab = await running(world);
+  const tab = await running(world, { recoveries: 2 });
   const updates = [];
   const update = world.fake.chrome.tabs.update;
   world.fake.chrome.tabs.update = async (id, props) => { updates.push(props); return update(id, props); };
@@ -74,7 +74,7 @@ test('a Maps list that stops growing in a hidden tab pauses with a reason instea
 
 test('a results box that cannot move pauses as stuck, while a visible list at its end still finishes', async () => {
   const stuck = engine();
-  const tab = await running(stuck);
+  const tab = await running(stuck, { recoveries: 2 });
   stuck.fake.chrome.tabs.sendMessage = async (_id, message) => {
     if (message.type === 'FEED_STEP') return step('a');
     if (message.type === 'FEED_SCROLL') return { ok: true, feedReady: true, feedHeight: 100, reachedEnd: false, moved: false, atBottom: false, visible: true };
@@ -237,4 +237,25 @@ test('long lists scroll inside their own boxes on small screens', () => {
   assert.match(read('dashboard.css'), /\.drawer-body \{[^}]*min-height: 0[^}]*overflow: auto/);
   assert.match(read('imports.html'), /<div class="table-wrap"><table class="import-table">/);
   assert.match(read('sidepanel.html'), /lib\/queue\.js[\s\S]*sidepanel\.js/);
+});
+
+test('1.3.0: a stuck list is reloaded twice on its own before it pauses for a person', async () => {
+  const world = engine();
+  const tab = await running(world);
+  const navigations = [];
+  const update = world.fake.chrome.tabs.update;
+  world.fake.chrome.tabs.update = async (id, props) => { if (props.url) navigations.push(props.url); return update(id, props); };
+  world.fake.chrome.tabs.sendMessage = async (_id, message) => {
+    if (message.type === 'FEED_STEP') return step('a');
+    if (message.type === 'FEED_SCROLL') return { ok: true, feedReady: true, feedHeight: 100, reachedEnd: false, moved: false, atBottom: false, visible: true };
+    return undefined;
+  };
+  for (let round = 1; round <= 3; round += 1) await send(world.handler, { type: 'PAGE_READY' }, { tab });
+  const [job] = await world.MTK.Store.getAll('jobs');
+  const events = await world.MTK.Store.getAll('events');
+  assert.equal(navigations.length, 2, 'two automatic reloads of the same search');
+  assert.ok(navigations.every((url) => url.includes('/maps/search/')));
+  assert.equal(events.filter((entry) => entry.type === 'feed_recovering').length, 2);
+  assert.equal(job.status, 'paused', 'the third time it pauses with a reason');
+  assert.equal(job.last_error, 'feed_scroll_stuck');
 });

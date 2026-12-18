@@ -119,9 +119,9 @@ test('the feed loop settles: three steps with no new cards end the job cleanly',
   assert.equal(stats.leads, 3);
 });
 
-test('a feed that never renders pauses the job as feed_not_ready instead of spinning', async () => {
+test('a feed that never renders pauses the job as feed_not_ready once its reloads are used up', async () => {
   const fake = createChrome();
-  const { data, calls, MTK } = feedStub([{ job_key: 'k1', keyword: 'pharmacy', city: 'Lahore', cc: 'PK', status: 'running', target: 10, collected: 0, page: 1, lease_owner: 'w' }]);
+  const { data, calls, MTK } = feedStub([{ job_key: 'k1', keyword: 'pharmacy', city: 'Lahore', cc: 'PK', status: 'running', target: 10, collected: 0, page: 1, lease_owner: 'w', recoveries: 2 }]);
   const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/maps/search/pharmacy+in+Lahore' });
   await fake.chrome.storage.local.set({ running: true, workers: [{ tabId: tab.id, job_key: 'k1', owner: 'w', nextActionAt: 0 }] });
   let stepMessages = 0;
