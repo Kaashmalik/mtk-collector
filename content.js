@@ -169,6 +169,19 @@
         reachedEnd: feedReachedEnd(feed), loading: feedLoading(feed), visible: pageVisible(), ...moved });
       return false;
     }
+    // Detail lane: this tab was navigated straight to one business's place page. One
+    // instant read, no in-page waiting (hidden tabs throttle timers); the worker retries.
+    // The name check keeps a slow navigation from returning the previous business.
+    if (message?.type === 'READ_PLACE') {
+      const signal = challengeSignal();
+      if (signal.blocked) { sendResponse({ blocked: true, kind: signal.kind }); return false; }
+      const panel = MTK.parsePanel(document);
+      const expected = MTK.normText(message.name);
+      const actual = MTK.normText(panel.name);
+      const matches = actual && expected && (actual === expected || actual.startsWith(expected) || expected.startsWith(actual));
+      sendResponse(matches ? { blocked: false, panel } : { ok: false, error: actual ? 'place_name_mismatch' : 'place_not_ready' });
+      return false;
+    }
     if (message?.type === 'READ_PANEL') {
       if (detectBlock()) { sendResponse({ blocked: true }); return false; }
       const cards = MTK.cardNodes(document);

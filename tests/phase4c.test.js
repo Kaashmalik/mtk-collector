@@ -70,15 +70,18 @@ test('quiet hours window is inclusive of start, exclusive of end, and wraps midn
   assert.equal(context.MTK.withinActiveHours({ enabled: true, start: 'nope', end: '' }, at(3, 0)), true, 'invalid values can never wedge collection');
 });
 
-test('pacing adds a 60-120s breather after every 25-40 opened panels', () => {
+test('pacing adds a 60-120s breather after every 25-40 opened panels once Google shows strain', () => {
   const { context } = loadSources(['lib/guard.js']);
   const calm = context.MTK.pacingDecision(10, 25);
   assert.equal(calm.cooldown, false);
-  assert.ok(calm.gapMs >= 5000 && calm.gapMs <= 10000, `page gap stays 5-10s, got ${calm.gapMs}`);
+  assert.ok(calm.gapMs >= 1200 && calm.gapMs <= 2200, `calm step gap is Eclair pace (1.2-2.2s), got ${calm.gapMs}`);
   assert.equal(calm.streak, 10);
-  const rest = context.MTK.pacingDecision(40, 25);
+  const calmLong = context.MTK.pacingDecision(40, 25, 0);
+  assert.equal(calmLong.cooldown, false, 'a calm run never takes a forced breather');
+  assert.equal(calmLong.streak, 0);
+  const rest = context.MTK.pacingDecision(40, 25, 2);
   assert.equal(rest.cooldown, true);
-  assert.ok(rest.gapMs >= 65000 && rest.gapMs <= 130000, `breather is 60-120s on top of the page gap, got ${rest.gapMs}`);
+  assert.ok(rest.gapMs >= 60000 + 4200 && rest.gapMs <= 120000 + 7700, `breather is 60-120s on top of the heated step gap, got ${rest.gapMs}`);
   assert.equal(rest.streak, 0, 'the streak resets so the next breather is not immediate');
   for (let index = 0; index < 200; index += 1) {
     const limit = context.MTK.newPanelLimit();
@@ -145,7 +148,7 @@ test('flipping stop mid-page ends the panel loop between reads', async () => {
 
 test('a long panel streak inserts a 60-120s breather before the next page', async () => {
   const fake = createChrome();
-  const { data, calls, MTK } = stubWithRealGuard([{ job_key: 'k1', keyword: 'pharmacy', city: 'Lahore', cc: 'PK', status: 'running', target: 10, collected: 0, page: 2, lease_owner: 'w', panel_streak: 40, panel_streak_limit: 25 }]);
+  const { data, calls, MTK } = stubWithRealGuard([{ job_key: 'k1', keyword: 'pharmacy', city: 'Lahore', cc: 'PK', status: 'running', target: 10, collected: 0, page: 2, lease_owner: 'w', panel_streak: 40, panel_streak_limit: 25, pace_heat: 2 }]);
   loadBackgroundWithRealGuard(fake, MTK);
   const tab = await fake.chrome.tabs.create({ url: 'https://www.google.com/maps/search/pharmacy+in+Lahore' });
   await fake.chrome.storage.local.set({ running: true, workers: [{ tabId: tab.id, job_key: 'k1', owner: 'w', nextActionAt: 0 }] });

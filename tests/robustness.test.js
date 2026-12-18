@@ -223,10 +223,10 @@ test('a long panel streak breather stays within 60-120 s and the logged length i
   for (const value of [0, 0.5, 0.999999]) {
     const fixedMath = Object.assign(Object.create(Math), { random: () => value });
     const { context } = loadSources(['lib/normalize.js', 'lib/guard.js'], { globals: { Math: fixedMath } });
-    const decision = context.MTK.pacingDecision(40, 25);
+    const decision = context.MTK.pacingDecision(40, 25, 2);
     assert.ok(decision.cooldownMs >= 60_000 && decision.cooldownMs <= 120_000, String(decision.cooldownMs));
     const pageGap = decision.gapMs - decision.cooldownMs;
-    assert.ok(pageGap >= 5000 && pageGap <= 10_000, `page gap ${pageGap}`);
+    assert.ok(pageGap >= 4200 && pageGap <= 7700, `heated step gap ${pageGap}`);
   }
 });
 

@@ -8,7 +8,7 @@ if (typeof importScripts === 'function') importScripts(
 
 (() => {
   const ALARM_NAME = 'mtk-collector-tick';
-  const VERSION = '1.2.0'; // keep in sync with manifest.json
+  const VERSION = '1.3.0'; // keep in sync with manifest.json
   const chromeApi = globalThis.chrome;
   const ownerPrefix = `worker-${crypto.randomUUID()}`;
   const bootAt = Date.now();
@@ -327,12 +327,16 @@ if (typeof importScripts === 'function') importScripts(
   }
   async function releaseWorker(tabId, fence, close = false) {
     let removed = false;
+    let detailTabId = null;
     await mutateWorkers((workers) => workers.filter((worker) => {
       const mine = worker.tabId === tabId && worker.job_key === fence.jobKey && worker.owner === fence.owner
         && (!worker.runId || worker.runId === fence.runId);
-      if (mine) removed = true;
+      if (mine) { removed = true; if (worker.detailTabId != null) detailTabId = worker.detailTabId; }
       return !mine;
     }));
+    // The detail tab is only a helper: it always goes with its worker, even when the
+    // search tab is kept open for a person to look at.
+    if (detailTabId != null && detailTabId !== tabId) await chromeApi.tabs.remove(detailTabId).catch(() => {});
     if (removed && close) {
       const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
       if (!workers.some((worker) => worker.tabId === tabId)) await chromeApi.tabs.remove(tabId).catch(() => {});
@@ -608,7 +612,7 @@ if (typeof importScripts === 'function') importScripts(
     stopChallengeWatch();
     setBadge('');
     try { await chromeApi.notifications?.clear?.(CHALLENGE_NOTIFICATION_ID); } catch (_) { /* best effort */ }
-    const tabs = new Set([...(local.workers || []).map((worker) => worker.tabId), ...allJobs.map((job) => job.active_tab_id)].filter(Boolean));
+    const tabs = new Set([...(local.workers || []).flatMap((worker) => [worker.tabId, worker.detailTabId]), ...allJobs.map((job) => job.active_tab_id)].filter(Boolean));
     for (const tabId of tabs) await chromeApi.tabs.remove(tabId).catch(() => {});
     // In-flight website work goes back to the queue unchanged (no attempt burned); its late
     // reply is discarded because the lease it held is gone.
@@ -629,7 +633,9 @@ if (typeof importScripts === 'function') importScripts(
       run: { id: '', ended_at: Date.now(), reason: 'block' } }));
     await appendChallengeLog({ at: challenge.at, event: 'blocked', kind, job_key: job.job_key, cooldown_minutes: cooldownMinutes });
     await event('block', { tabId, job_key: job.job_key, kind, cooldown_minutes: cooldownMinutes, stopForDay: result.stopForDay });
-    for (const worker of workers) if (worker.tabId !== tabId) await chromeApi.tabs.remove(worker.tabId).catch(() => {});
+    for (const worker of workers) {
+      for (const id of [worker.tabId, worker.detailTabId]) if (id != null && id !== tabId) await chromeApi.tabs.remove(id).catch(() => {});
+    }
     await showChallengeNotification(challenge);
     setBadge('!');
     startChallengeWatch(tabId, job.job_key);
@@ -901,8 +907,9 @@ if (typeof importScripts === 'function') importScripts(
     const savedRecords = [];
     let added = 0;
     let collected = collectedStart;
+    // One full guard check per step; commitLead still fences every single write.
+    if (!(await mayAct(fence.tabId, fence))) return { records: savedRecords, added, collected, fenced: true };
     for (const raw of rawRecords) {
-      if (!(await mayAct(fence.tabId, fence))) return { records: savedRecords, added, collected, fenced: true };
       if (raw.sponsored && !settings.includeSponsored) continue;
       const cardIndex = raw.card_index;
       const record = { ...raw, source_kind: 'maps', campaign_id: job.campaign_id || job.job_key,
@@ -938,18 +945,201 @@ if (typeof importScripts === 'function') importScripts(
     return { records: savedRecords, added, collected };
   }
 
-  // Panel enrichment happens while the extracted cards are still rendered — Maps
-  // virtualises them away once the feed scrolls, so card indexes must be used now.
-  // Returns the number of panels opened, or null when a block paused the job.
-  async function enrichStepPanels(tabId, job, savedRecords, fence) {
+  // Merges one verified place-panel read into a saved record (shared by the in-tab
+  // click path and the detail lane). Panel values win when they are at least as
+  // confident and as fresh as what the card gave us.
+  function mergePanel(record, panel, job) {
+    const enriched = { ...record, field_sources: { ...(record.field_sources || {}) }, stages: { ...(record.stages || {}), panel: 'done' } };
+    for (const field of ['name', 'category', 'address', 'phone', 'website', 'hours', 'plus_code', 'cid', 'place_id', 'closed', 'lat', 'lon']) {
+      const oldSource = record.field_sources?.[field] || {};
+      const newSource = panel.field_sources?.[field] || {};
+      if (panel[field] != null && panel[field] !== '' && (enriched[field] == null || enriched[field] === ''
+        || (Number(newSource.conf || 0) >= Number(oldSource.conf || 0) && (Date.parse(newSource.at || '') || 0) >= (Date.parse(oldSource.at || '') || 0)))) {
+        enriched[field] = panel[field];
+        if (panel.field_sources?.[field]) enriched.field_sources[field] = { ...newSource, v: panel[field] };
+        else if (record[field] !== panel[field]) delete enriched.field_sources[field];
+      }
+    }
+    enriched.has_website = enriched.website ? 'yes' : 'no';
+    if (enriched.phone) {
+      const parsedPhone = MTK.parsePhone(enriched.phone, job.cc);
+      enriched.phone_e164 = parsedPhone.e164 || enriched.phone_e164 || '';
+      enriched.phone_type = parsedPhone.type;
+    }
+    enriched.confidence = enriched.website && enriched.phone ? 0.95 : enriched.phone ? 0.85 : enriched.confidence;
+    // A verified panel read is direct evidence the listing is live: promote freshness so
+    // the lead passes the export gate instead of being stuck at 'unverified'.
+    enriched.freshness = 'fresh';
+    enriched.last_verified_at = new Date().toISOString();
+    return enriched;
+  }
+  function gapFor(kind, heat) {
+    if (typeof MTK.randomGap !== 'function') return 1500;
+    const bounds = typeof MTK.paceBounds === 'function' ? MTK.paceBounds(kind, heat) : null;
+    return bounds ? MTK.randomGap(bounds.min, bounds.max) : MTK.randomGap();
+  }
+
+  // --- Detail lane (1.3.0) -------------------------------------------------------------
+  // Eclair's speed trick: the search tab only scrolls and reads cards, while a second
+  // "detail" tab in the same worker window opens each business's own place page from a
+  // queue. The list never waits for detail reads. The lane is in-memory: a worker
+  // restart only loses pending enrichment, never a saved lead. Three failed reads in a
+  // row (for example a place page that will not render in a hidden tab) switch the job
+  // back to the older in-tab click path.
+  const DETAIL_QUEUE_HIGH = 16;
+  const DETAIL_QUEUE_LOW = 8;
+  const DETAIL_FAILS_TO_DISABLE = 3;
+  const DETAIL_LOAD_MS = Number(globalThis.MTK_DETAIL_LOAD_MS ?? 15_000);
+  const DETAIL_RETRY_MS = Number(globalThis.MTK_DETAIL_RETRY_MS ?? 600);
+  const DETAIL_READ_TRIES = 14; // ~8 s of hydration polling per place
+  const detailLanes = new Map();
+  function placeUrl(record) {
+    const href = String(record?.source_link || '');
+    if (!/\/maps\/place\//.test(href)) return '';
+    try {
+      const url = new URL(href, 'https://www.google.com');
+      if (url.protocol !== 'https:' || !/^(www\.)?google\.com$/i.test(url.hostname)) return '';
+      url.searchParams.set('hl', 'en');
+      return url.href;
+    } catch (_) { return ''; }
+  }
+  function createDetailLane(feedTabId, job, fence) {
+    const lane = { feedTabId, tabId: null, queue: [], busy: null, fails: 0, disabled: false, stopped: false, reads: 0, warning: false, heat: 0 };
+    const sleep = (ms) => abortableSleep(ms, 200, fence);
+    async function ensureTab(url) {
+      if (lane.tabId != null) {
+        const alive = await chromeApi.tabs.get(lane.tabId).catch(() => null);
+        if (alive) { await chromeApi.tabs.update(lane.tabId, { url, active: false }); return lane.tabId; }
+        lane.tabId = null;
+      }
+      const workers = (await chromeApi.storage.local.get(['workers'])).workers || [];
+      const mine = workers.find((worker) => worker.tabId === feedTabId && worker.owner === fence.owner);
+      if (!mine) return null;
+      const known = mine.detailTabId != null ? await chromeApi.tabs.get(mine.detailTabId).catch(() => null) : null;
+      if (known) {
+        lane.tabId = known.id;
+        await chromeApi.tabs.update(lane.tabId, { url, active: false });
+        return lane.tabId;
+      }
+      const feedTab = await chromeApi.tabs.get(feedTabId).catch(() => null);
+      const created = await chromeApi.tabs.create({ url, active: false, ...(feedTab?.windowId != null ? { windowId: feedTab.windowId } : {}) });
+      lane.tabId = created.id;
+      let kept = false;
+      await mutateWorkers((latest) => latest.map((worker) => {
+        if (worker.tabId !== feedTabId || worker.owner !== fence.owner) return worker;
+        kept = true;
+        return { ...worker, detailTabId: created.id };
+      }));
+      if (!kept) { await chromeApi.tabs.remove(created.id).catch(() => {}); lane.tabId = null; return null; }
+      return lane.tabId;
+    }
+    async function readPlace(url, name) {
+      const tabId = await ensureTab(url);
+      if (tabId == null) return { ok: false, error: 'detail_tab_unavailable' };
+      const deadline = Date.now() + DETAIL_LOAD_MS;
+      while (Date.now() < deadline) {
+        if (!(await stillCurrent(fence))) return { ok: false, error: 'fenced' };
+        const tab = await chromeApi.tabs.get(tabId).catch(() => null);
+        if (!tab) { lane.tabId = null; return { ok: false, error: 'detail_tab_closed' }; }
+        if (tab.status === 'complete') break;
+        await sleep(250);
+      }
+      // The page hydrates after "complete": poll from the worker (never throttled) until
+      // the place panel shows the expected name, like Eclair's GET_MAPS_ADDRESS retries.
+      let last = { ok: false, error: 'detail_unreachable' };
+      for (let attempt = 0; attempt < DETAIL_READ_TRIES; attempt += 1) {
+        if (!(await stillCurrent(fence))) return { ok: false, error: 'fenced' };
+        try {
+          const result = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'READ_PLACE', name }), 5_000);
+          if (result?.blocked || result?.panel) return result;
+          if (result) last = result;
+        } catch (_) { /* content script still loading */ }
+        await sleep(DETAIL_RETRY_MS);
+      }
+      return last;
+    }
+    // Every handed-over record is finished here (panel merge when possible, then website
+    // queueing, scoring and the save), because the feed loop skips records it hands over.
+    async function finish(entry, panel) {
+      let record = panel ? mergePanel(entry.record, panel, job) : entry.record;
+      const queued = await queueWebsiteWork(record, job);
+      record = await scoreLead(queued.record);
+      const saved = await commitLead(record, fence);
+      if (saved && queued.queued) scheduleWebsiteDrain(0);
+      if (saved) entry.record = record;
+    }
+    async function run() {
+      while (lane.queue.length && !lane.stopped) {
+        const entry = lane.queue.shift();
+        if (!(await mayAct(feedTabId, fence))) { lane.stopped = true; break; }
+        if (lane.disabled) { await finish(entry, null); continue; }
+        await sleep(gapFor('panel', lane.heat));
+        let result;
+        try { result = await readPlace(entry.url, entry.record.name); } catch (error) { result = { ok: false, error: error.message }; }
+        if (result?.error === 'fenced') { lane.stopped = true; break; }
+        if (result?.blocked) {
+          lane.stopped = true;
+          const local = await chromeApi.storage.local.get(['guard']);
+          await blockDetected(lane.tabId ?? feedTabId, job, local.guard || {}, { kind: result.kind || 'captcha', fence });
+          break;
+        }
+        if (result?.panel) {
+          lane.fails = 0;
+          lane.reads += 1;
+          await finish(entry, result.panel);
+          continue;
+        }
+        lane.fails += 1;
+        lane.warning = true;
+        await event('panel_skipped', { job_key: job.job_key, reason: result?.error || 'detail_not_verified', lane: 'detail' });
+        if (lane.fails >= DETAIL_FAILS_TO_DISABLE && !lane.disabled) {
+          lane.disabled = true;
+          await event('detail_lane_disabled', { job_key: job.job_key, reason: result?.error || 'detail_not_verified' });
+        }
+        await finish(entry, null);
+      }
+    }
+    function wake() {
+      if (lane.busy || lane.stopped || !lane.queue.length) return;
+      lane.busy = run().catch((error) => event('detail_lane_failed', { job_key: job.job_key, reason: error.message }))
+        .finally(() => { lane.busy = null; wake(); });
+    }
+    lane.enqueue = (entry) => { lane.queue.push(entry); wake(); };
+    // Waits for the queue to fall to `low` items (backpressure) or to empty (drain).
+    lane.waitBelow = async (low = 0) => {
+      while (!lane.stopped && (lane.queue.length > low || (low === 0 && lane.busy))) {
+        wake();
+        if (!lane.busy) break;
+        await lane.busy;
+      }
+    };
+    lane.drain = () => lane.waitBelow(0);
+    lane.takeReads = () => { const reads = lane.reads; lane.reads = 0; return reads; };
+    lane.takeWarning = () => { const warning = lane.warning; lane.warning = false; return warning; };
+    lane.stop = () => { lane.stopped = true; lane.queue.length = 0; };
+    return lane;
+  }
+
+  // Panel enrichment. Records with a place link go to the detail lane (non-blocking);
+  // the rest are read in-tab by clicking their card, which must happen now, while the
+  // extracted cards are still rendered — Maps virtualises them away once the feed scrolls.
+  // Returns the number of in-tab panels opened, or null when a block paused the job.
+  async function enrichStepPanels(tabId, job, savedRecords, fence, lane = null, heat = 0) {
     let panelCount = 0;
     for (const entry of savedRecords) {
-      if (panelCount >= PANELS_PER_STEP || entry.record.stages?.panel === 'done' || !MTK.panelWorthOpening(entry.record)) continue;
+      if (entry.record.stages?.panel === 'done' || !MTK.panelWorthOpening(entry.record)) continue;
+      const url = lane && !lane.disabled && !lane.stopped ? placeUrl(entry.record) : '';
+      if (url) {
+        entry.lane = true;
+        lane.enqueue({ record: entry.record, url });
+        continue;
+      }
+      if (panelCount >= PANELS_PER_STEP) continue;
       // Stop stays instant mid-run: the sleep is abortable and the loop checks the
       // running flag between panels (records already saved are kept, of course).
       if (!(await mayAct(tabId, fence))) return null;
       panelCount += 1;
-      await abortableSleep(MTK.randomGap(), 400, fence);
+      await abortableSleep(gapFor('panel', heat), 400, fence);
       try {
         if (!(await mayAct(tabId, fence))) return null;
         const panelResult = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'READ_PANEL', cardIndex: entry.cardIndex, name: entry.record.name }), 10_000);
@@ -963,35 +1153,14 @@ if (typeof importScripts === 'function') importScripts(
           await event('panel_skipped', { job_key: job.job_key, reason: panelResult?.error || 'panel_not_verified' });
           continue;
         }
-        const panel = panelResult.panel;
-        const enriched = { ...entry.record, field_sources: { ...(entry.record.field_sources || {}) }, stages: { ...(entry.record.stages || {}), panel: 'done' } };
-        for (const field of ['name', 'category', 'address', 'phone', 'website', 'hours', 'plus_code', 'cid', 'place_id', 'closed', 'lat', 'lon']) {
-          const oldSource = entry.record.field_sources?.[field] || {};
-          const newSource = panel.field_sources?.[field] || {};
-          if (panel[field] != null && panel[field] !== '' && (enriched[field] == null || enriched[field] === ''
-            || (Number(newSource.conf || 0) >= Number(oldSource.conf || 0) && (Date.parse(newSource.at || '') || 0) >= (Date.parse(oldSource.at || '') || 0)))) {
-            enriched[field] = panel[field];
-            if (panel.field_sources?.[field]) enriched.field_sources[field] = { ...newSource, v: panel[field] };
-            else if (entry.record[field] !== panel[field]) delete enriched.field_sources[field];
-          }
-        }
-        enriched.has_website = enriched.website ? 'yes' : 'no';
-        if (enriched.phone) {
-          const parsedPhone = MTK.parsePhone(enriched.phone, job.cc);
-          enriched.phone_e164 = parsedPhone.e164 || enriched.phone_e164 || '';
-          enriched.phone_type = parsedPhone.type;
-        }
-        enriched.confidence = enriched.website && enriched.phone ? 0.95 : enriched.phone ? 0.85 : enriched.confidence;
-        // A verified panel read is direct evidence the listing is live: promote freshness so
-        // the lead passes the export gate instead of being stuck at 'unverified'.
-        enriched.freshness = 'fresh';
-        enriched.last_verified_at = new Date().toISOString();
+        const enriched = mergePanel(entry.record, panelResult.panel, job);
         if (!(await commitLead(enriched, fence))) return null;
         entry.record = enriched;
       } catch (error) {
         await event('panel_skipped', { job_key: job.job_key, reason: error.message });
       }
     }
+    if (lane && lane.queue.length > DETAIL_QUEUE_HIGH) await lane.waitBelow(DETAIL_QUEUE_LOW);
     return panelCount;
   }
 
@@ -999,6 +1168,8 @@ if (typeof importScripts === 'function') importScripts(
   // A cap ends a job as 'partial' (continuation possible); a real end of list is 'done'.
   // finish_reason records which signal ended it (plan §7.4).
   async function finishFeedJob(tabId, job, collected, startedCollected, steps, reason, fence, status = 'done') {
+    // Pending detail reads finish first: they belong to this job and need its lease.
+    await detailLanes.get(tabId)?.drain();
     if (!(await stillCurrent(fence))) return;
     const done = await MTK.Store.finishJobIfOwner(fence, { page: steps, feed_steps: steps, status, finish_reason: reason,
       lease_owner: '', lease_expires_at: 0, active_tab_id: null, last_error: status === 'partial' ? reason : '' });
@@ -1204,6 +1375,16 @@ if (typeof importScripts === 'function') importScripts(
   }
 
   async function collectFeed(tabId, job, fence) {
+    const lane = createDetailLane(tabId, job, fence);
+    detailLanes.set(tabId, lane);
+    try {
+      return await collectFeedSteps(tabId, job, fence, lane);
+    } finally {
+      lane.stop();
+      if (detailLanes.get(tabId) === lane) detailLanes.delete(tabId);
+    }
+  }
+  async function collectFeedSteps(tabId, job, fence, lane) {
     const tabUrl = (await withTabRetry(() => chromeApi.tabs.get(tabId))).url || '';
     let settings = (await chromeApi.storage.local.get(['settings'])).settings || {};
     const startedCollected = Number(job.collected || 0);
@@ -1219,6 +1400,17 @@ if (typeof importScripts === 'function') importScripts(
     let everCards = false;
     let panelStreak = Number(job.panel_streak || 0);
     let panelLimit = Number(job.panel_streak_limit || 0) || (typeof MTK.newPanelLimit === 'function' ? MTK.newPanelLimit() : 30);
+    // Adaptive pacing state (guard.js nextHeat): persisted on the job so a resumed job
+    // keeps its caution level.
+    let pace = { heat: Number(job.pace_heat || 0), clean: 0 };
+    const warmUp = async (reason) => {
+      if (typeof MTK.nextHeat !== 'function') return;
+      const before = pace.heat;
+      pace = MTK.nextHeat(pace, { warning: true });
+      lane.heat = pace.heat;
+      if (pace.heat !== before) await event('pace_slower', { job_key: job.job_key, heat: pace.heat, reason });
+    };
+    lane.heat = pace.heat;
     while (true) {
       // STOP is honored between every step; already-saved records are kept.
       if (!(await mayAct(tabId, fence))) return;
@@ -1243,6 +1435,7 @@ if (typeof importScripts === 'function') importScripts(
           await event('parser_drift', { job_key: job.job_key, card_count: 0, reason: 'feed_not_ready' });
           return;
         }
+        if (notReadyTries === 3) await warmUp('feed_slow');
         await abortableSleep(Number(globalThis.MTK_FEED_RETRY_MS ?? 2500), 400, fence);
         continue;
       }
@@ -1267,12 +1460,14 @@ if (typeof importScripts === 'function') importScripts(
       }
       // Panel reads use the just-extracted card indexes — they are only valid before
       // the next scroll, which is why the scroll happens at the end of the iteration.
-      const panels = await enrichStepPanels(tabId, job, saved.records, fence);
+      const panels = await enrichStepPanels(tabId, job, saved.records, fence, lane, pace.heat);
       if (panels === null) return; // a block paused the job during enrichment
-      panelStreak += panels;
+      panelStreak += panels + lane.takeReads();
       let websiteQueued = false;
+      if (!(await mayAct(tabId, fence))) return;
       for (const entry of saved.records) {
-        if (!(await mayAct(tabId, fence))) return;
+        // Records handed to the detail lane are scored and saved there, after their panel read.
+        if (entry.lane) continue;
         const queued = await queueWebsiteWork(entry.record, job);
         websiteQueued ||= queued.queued;
         entry.record = await scoreLead(queued.record);
@@ -1291,7 +1486,16 @@ if (typeof importScripts === 'function') importScripts(
       // Eclair pacing: track opened panels across steps; after every 25-40 of them
       // the next gap grows by a 60-120s breather and the threshold re-rolls. The
       // breather is served by the scheduler, not a sleep, so the worker idles cleanly.
-      const pacing = typeof MTK.pacingDecision === 'function' ? MTK.pacingDecision(panelStreak, panelLimit) : null;
+      const loadingNow = Boolean(response.loading) && saved.added === 0;
+      const stepWarning = lane.takeWarning() || loadingNow;
+      if (stepWarning) await warmUp(loadingNow ? 'feed_loading' : 'detail_reads_failing');
+      else if (typeof MTK.nextHeat === 'function') {
+        const before = pace.heat;
+        pace = MTK.nextHeat(pace, {});
+        lane.heat = pace.heat;
+        if (pace.heat < before) await event('pace_faster', { job_key: job.job_key, heat: pace.heat });
+      }
+      const pacing = typeof MTK.pacingDecision === 'function' ? MTK.pacingDecision(panelStreak, panelLimit, pace.heat) : null;
       if (pacing?.cooldown) await event('pacing_cooldown', { job_key: job.job_key, panels: panelStreak, ms: pacing.cooldownMs });
       if (!(await mayAct(tabId, fence))) return;
       const scroll = await withTimeout(chromeApi.tabs.sendMessage(tabId, { type: 'FEED_SCROLL' }));
@@ -1357,15 +1561,17 @@ if (typeof importScripts === 'function') importScripts(
       const nextActionAt = pacing?.cooldown ? Date.now() + pacing.gapMs : 0;
       if (!(await updateOwned(fence, { page: steps, feed_steps: steps, next_action_at: nextActionAt,
         lease_expires_at: Math.max(Date.now(), nextActionAt) + 120_000,
-        panel_streak: pacing ? pacing.streak : panelStreak,
+        panel_streak: pacing ? pacing.streak : panelStreak, pace_heat: pace.heat,
         panel_streak_limit: pacing?.cooldown && typeof MTK.newPanelLimit === 'function' ? MTK.newPanelLimit() : panelLimit }))) return;
       if (pacing?.cooldown) {
+        await lane.drain();
+        if (!(await stillCurrent(fence))) return;
         await mutateWorkers((workers) => workers.map((worker) => worker.tabId === tabId && worker.owner === fence.owner
           ? { ...worker, nextActionAt, nextPage: steps } : worker));
         scheduleDrive(pacing.gapMs || 0);
         return;
       }
-      await abortableSleep(typeof MTK.randomGap === 'function' ? MTK.randomGap() : 5000, 400, fence);
+      await abortableSleep(gapFor('step', pace.heat), 400, fence);
     }
   }
   async function scanTab(tabId, job) {
@@ -1844,7 +2050,10 @@ if (typeof importScripts === 'function') importScripts(
     const runId = local.running ? await control(ensureRunUnlocked) : '';
     const alive = [];
     const reapAfterBoot = new Set();
-    for (const worker of workers) {
+    for (const rawWorker of workers) {
+      // Detail lanes live in memory, so their tabs never survive a worker restart.
+      if (rawWorker.detailTabId != null) await chromeApi.tabs.remove(rawWorker.detailTabId).catch(() => {});
+      const { detailTabId: _detail, ...worker } = rawWorker;
       const job = jobs.find((entry) => entry.job_key === worker.job_key);
       const tab = await chromeApi.tabs.get(worker.tabId).catch(() => null);
       const validTab = tab && /^https:\/\/(www\.)?google\.com\//.test(tab.url || '');
