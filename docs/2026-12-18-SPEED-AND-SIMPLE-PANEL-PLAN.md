@@ -33,10 +33,12 @@ Goal: collect as fast as Eclair, stay accurate, and make the side panel one fiel
       per-lead quality badge (complete / partial / review).
 - [x] **5. Automation**: auto-expand related searches from packs (panel), auto CRM sync when connected
       (Settings switch, on by default), finish notification with counts.
-- [ ] **7. Release**: tests, live comparison against Eclair on 3 searches, README, CRM snapshot.
+- [ ] **7. Release**: tests ✓ (195), README ✓, CRM snapshot ✓ (`5679f5f`); **left: live comparison against
+      Eclair on 3 searches** (dentists in Lahore, salons in Dubai, plumbers in Manchester).
 
 ## Log
 - 2026-12-18: Phase 1 shipped (1.3.0 in progress). 184 tests pass.
 - 2026-12-18: Phase 6 shipped: three-card panel, settings.html, `parseQuickQuery`/`relatedKeywords`/`quickJobs`/`countryFromTimezone` in lib/queue.js, `settings.maxTabs` honoured. 191 tests pass.
 - 2026-12-18: Phases 3 and 4 shipped: two automatic reloads before a pause; places checked in the last 30 days are not reopened and keep `fresh`. 193 tests pass.
 - 2026-12-18: Phases 2 and 5 shipped: tab setting, auto CRM sync per finished job, finish notification. 195 tests pass.
+- 2026-12-18: README and CRM snapshot updated to 1.3.0. Live Chrome run not done yet.
