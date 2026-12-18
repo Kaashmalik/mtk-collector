@@ -131,58 +131,203 @@ async function refresh() {
   }
 }
 
+// --- Business types and cities (1.3.1): several of each, every combination runs ---
+// The chosen lists are kept in settings.panelDraft so they survive closing the panel.
+const draft = { keywords: [], places: [] };
+const MAX_KEYWORDS = 20;
+const MAX_PLACES = 10;
+const placeKey = (place) => `${MTK.normText(place.name)}|${place.cc}`;
+async function saveDraft() {
+  await saveSettings({ panelDraft: { keywords: draft.keywords, places: draft.places } });
+}
+function chip(text, title, onRemove) {
+  const item = document.createElement('li');
+  item.className = 'chip-item';
+  const label = document.createElement('span');
+  label.textContent = text;
+  if (title) label.title = title;
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'chip-x';
+  remove.textContent = '×';
+  remove.setAttribute('aria-label', `Remove ${text}`);
+  remove.addEventListener('click', onRemove);
+  item.append(label, remove);
+  return item;
+}
+function renderDraft() {
+  $('kw-chips').replaceChildren(...draft.keywords.map((keyword) => chip(keyword, '', () => removeKeyword(keyword))));
+  $('city-chips').replaceChildren(...draft.places.map((place) => chip(place.name, locations.countries[place.cc]?.name || place.cc, () => removePlace(place))));
+  if (!draft.places.length) $('city-chips').innerHTML = '<li class="muted">No city yet. Pick one below.</li>';
+  for (const button of $('presets').querySelectorAll('button')) {
+    const on = draft.keywords.some((keyword) => MTK.normText(keyword) === MTK.normText(button.dataset.keyword));
+    button.classList.toggle('on', on);
+    button.setAttribute('aria-pressed', String(on));
+  }
+  renderPlan();
+}
+function plannedJobs() {
+  const related = $('related').checked;
+  return MTK.planJobs(draft.keywords, draft.places, {
+    relatedFor: (keyword) => related ? MTK.relatedKeywords(keyword, packs, 3) : [],
+    target: Number($('target').value) || 60,
+    organic: lastSettings.sources?.googleSearch === true
+  });
+}
+function renderPlan() {
+  const line = $('plan-line');
+  if (!draft.keywords.length || !draft.places.length) {
+    line.textContent = !draft.keywords.length ? 'Add at least one business type.' : 'Add at least one city.';
+    return;
+  }
+  const { jobs, dropped } = plannedJobs();
+  const base = draft.keywords.length * draft.places.length;
+  const extra = jobs.length - Math.min(base, jobs.length);
+  line.textContent = `${draft.keywords.length} type${draft.keywords.length === 1 ? '' : 's'} × ${draft.places.length} cit${draft.places.length === 1 ? 'y' : 'ies'} = ${jobs.length} search${jobs.length === 1 ? '' : 'es'}`
+    + (extra > 0 ? ` (incl. ${extra} similar)` : '') + (dropped ? `. ${dropped} more left out: the limit is 40 per Start.` : '.');
+}
+function addKeywords(values) {
+  let added = 0;
+  for (const value of values) {
+    if (draft.keywords.length >= MAX_KEYWORDS) { $('queue-status').textContent = `Up to ${MAX_KEYWORDS} business types at once.`; break; }
+    if (draft.keywords.some((keyword) => MTK.normText(keyword) === MTK.normText(value))) continue;
+    draft.keywords.push(value);
+    added += 1;
+  }
+  return added;
+}
+function removeKeyword(value) {
+  draft.keywords = draft.keywords.filter((keyword) => keyword !== value);
+  renderDraft();
+  void saveDraft();
+}
+function addPlace(place) {
+  if (!place?.name || !place.cc) return false;
+  if (draft.places.some((entry) => placeKey(entry) === placeKey(place))) return false;
+  if (draft.places.length >= MAX_PLACES) { $('queue-status').textContent = `Up to ${MAX_PLACES} cities at once.`; return false; }
+  draft.places.push({ name: place.name, cc: place.cc, region: place.region || '' });
+  return true;
+}
+function removePlace(place) {
+  draft.places = draft.places.filter((entry) => placeKey(entry) !== placeKey(place));
+  renderDraft();
+  void saveDraft();
+}
+// Reads the keyword box: "dentist, salon" adds two; "dentists in Lahore" also adds the city.
+function takeTypedKeywords() {
+  const input = $('kw-input');
+  const text = input.value.trim();
+  if (!text) return 0;
+  let count = 0;
+  for (const part of MTK.splitKeywords(text)) {
+    const parsed = MTK.parseQuickQuery(part, locations.cities);
+    if (parsed.cityName && parsed.keyword) {
+      addPlace(parsed.city ? { name: parsed.city.name, cc: parsed.city.country, region: parsed.city.region }
+        : { name: parsed.cityName, cc: fallbackCountry() });
+      count += addKeywords([parsed.keyword]);
+    } else if (parsed.city && !parsed.keyword) {
+      addPlace({ name: parsed.city.name, cc: parsed.city.country, region: parsed.city.region });
+    } else count += addKeywords([part]);
+  }
+  input.value = '';
+  renderDraft();
+  void saveDraft();
+  return count;
+}
 function renderPresets(industries) {
   $('presets').replaceChildren(...industries
     .filter((industry) => industry.search)
     .sort((a, b) => Number(b.weight || 0) - Number(a.weight || 0))
-    .slice(0, 8)
     .map((industry) => {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'preset';
       button.textContent = industry.search;
       button.title = industry.label;
+      button.dataset.keyword = industry.search;
       button.addEventListener('click', () => {
-        const parsed = MTK.parseQuickQuery($('query').value, locations.cities);
-        const place = parsed.cityName || lastSettings.lastCity || '';
-        $('query').value = place ? `${industry.search} in ${place}` : `${industry.search} in `;
-        $('query').focus();
+        const chosen = draft.keywords.find((keyword) => MTK.normText(keyword) === MTK.normText(industry.search));
+        if (chosen) removeKeyword(chosen);
+        else { addKeywords([industry.search]); renderDraft(); void saveDraft(); }
       });
       return button;
     }));
 }
+// City dropdown: MTK Codex cities grouped by country, then "Other city…" for anything else.
+function renderCitySelect() {
+  const select = $('city-select');
+  const groups = Object.entries(locations.countries).map(([code, country]) => {
+    const group = document.createElement('optgroup');
+    group.label = country.name;
+    group.append(...locations.cities.filter((city) => city.country === code)
+      .sort((a, b) => Number(a.priority || 9) - Number(b.priority || 9) || a.name.localeCompare(b.name))
+      .map((city) => new Option(city.name, city.id)));
+    return group;
+  }).filter((group) => group.children.length);
+  select.replaceChildren(new Option('+ Add a city…', ''), ...groups, new Option('Other city (type it)…', '__other'));
+  $('other-city-country').replaceChildren(...Object.entries(locations.countries).map(([code, country]) => new Option(country.name, code)));
+}
+$('city-select').addEventListener('change', () => {
+  const value = $('city-select').value;
+  if (value === '__other') {
+    $('other-city').hidden = false;
+    $('other-city-country').value = fallbackCountry();
+    $('other-city-name').focus();
+  } else if (value) {
+    const city = locations.cities.find((entry) => entry.id === value);
+    if (city && addPlace({ name: city.name, cc: city.country, region: city.region })) { renderDraft(); void saveDraft(); }
+  }
+  $('city-select').value = '';
+});
+function addOtherCity() {
+  const name = $('other-city-name').value.replace(/\s+/g, ' ').trim();
+  if (!name) { $('other-city-name').focus(); return; }
+  const known = locations.cities.find((city) => MTK.normText(city.name) === MTK.normText(name));
+  const place = known ? { name: known.name, cc: known.country, region: known.region } : { name, cc: $('other-city-country').value || fallbackCountry() };
+  if (addPlace(place)) { renderDraft(); void saveDraft(); }
+  $('other-city-name').value = '';
+  $('other-city').hidden = true;
+}
+$('other-city-add').addEventListener('click', addOtherCity);
+$('other-city-name').addEventListener('keydown', (event) => { if (event.key === 'Enter') addOtherCity(); if (event.key === 'Escape') $('other-city').hidden = true; });
+$('kw-input').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' || event.key === ',') { event.preventDefault(); takeTypedKeywords(); }
+  else if (event.key === 'Backspace' && !$('kw-input').value && draft.keywords.length) removeKeyword(draft.keywords.at(-1));
+});
+$('kw-input').addEventListener('paste', () => setTimeout(() => { if (/[,;\n]/.test($('kw-input').value)) takeTypedKeywords(); }, 0));
+$('kw-box').addEventListener('click', (event) => { if (event.target === $('kw-box')) $('kw-input').focus(); });
+for (const id of ['related', 'target']) $(id).addEventListener('input', renderPlan);
+$('target').addEventListener('change', () => {
+  const value = Math.max(1, Math.min(300, Math.round(Number($('target').value) || 60)));
+  $('target').value = String(value);
+  renderPlan();
+});
 
-async function startFromQuery() {
+async function startSearches() {
   const statusLine = $('queue-status');
-  const text = $('query').value.trim();
-  if (!text) {
-    // An empty box resumes whatever is already queued.
+  takeTypedKeywords();
+  if (!draft.keywords.length && !draft.places.length) {
+    // Nothing chosen: resume whatever is already queued.
     const state = await request('GET_STATE').catch(() => null);
-    if (!state?.counts?.queued) { statusLine.textContent = 'Type a search first, for example "dentists in Lahore".'; return; }
+    if (!state?.counts?.queued) { statusLine.textContent = 'Add a business type and a city first.'; return; }
     const result = await request('START');
     statusLine.textContent = result?.ok ? 'Started the queued searches.' : `Could not start: ${result?.error || 'try again'}.`;
     await refresh();
     return;
   }
-  const parsed = MTK.parseQuickQuery(text, locations.cities);
-  if (!parsed.keyword) { statusLine.textContent = 'Add what to look for, for example "dentists in Lahore".'; return; }
-  if (!parsed.cityName) { statusLine.textContent = `Add a place, for example "${parsed.keyword} in Lahore".`; return; }
-  const cc = parsed.city?.country || fallbackCountry();
-  const related = $('related').checked ? MTK.relatedKeywords(parsed.keyword, packs, 3) : [];
-  const jobs = MTK.quickJobs({ keyword: parsed.keyword, city: parsed.cityName, region: parsed.city?.region || '', cc },
-    { related, target: Number($('target').value) || 60, organic: lastSettings.sources?.googleSearch === true });
+  if (!draft.keywords.length) { statusLine.textContent = 'Add at least one business type.'; $('kw-input').focus(); return; }
+  if (!draft.places.length) { statusLine.textContent = 'Add at least one city.'; $('city-select').focus(); return; }
+  const { jobs } = plannedJobs();
   startButton.disabled = true;
   try {
     const queued = await request('ADD_JOBS', { jobs });
     if (!queued?.ok) { statusLine.textContent = `Could not queue: ${queued?.error || 'try again'}.`; return; }
-    await saveSettings({ lastCity: parsed.cityName, lastCountry: cc });
+    await saveSettings({ lastCity: draft.places[0].name, lastCountry: draft.places[0].cc });
     const started = await request('START');
-    const extra = jobs.length > 1 ? ` (+${jobs.length - 1} similar)` : '';
-    const where = parsed.city ? parsed.cityName : `${parsed.cityName}, ${locations.countries[cc]?.name || cc}`;
+    const already = jobs.length - queued.added - (queued.skipped || 0);
     statusLine.textContent = started?.ok
-      ? `${queued.added ? 'Started' : 'Already queued'}: ${parsed.keyword} in ${where}${extra}.`
+      ? `Started ${queued.added} search${queued.added === 1 ? '' : 'es'}${already > 0 ? ` (${already} already queued)` : ''}.`
       : `Queued, but could not start: ${started?.error || 'try again'}.`;
-    $('query').value = '';
   } finally {
     startButton.disabled = false;
     await refresh();
@@ -193,17 +338,22 @@ async function startFromQuery() {
   try { locations = await (await fetch(chrome.runtime.getURL('config/locations.json'))).json(); } catch (_) { /* keep defaults */ }
   try { packs = (await (await fetch(chrome.runtime.getURL('config/packs.json'))).json()).packs || []; } catch (_) { packs = []; }
   try { renderPresets(await (await fetch(chrome.runtime.getURL('config/industries.json'))).json()); } catch (_) { /* chips are optional */ }
-  // Provenance: the country collection runs from is set once, from the timezone.
+  renderCitySelect();
   const stored = (await chrome.storage.local.get(['settings'])).settings || {};
+  lastSettings = stored;
+  // Provenance: the country collection runs from is set once, from the timezone.
   if (!stored.collectedFromCountry) {
     const detected = MTK.countryFromTimezone(Intl.DateTimeFormat().resolvedOptions().timeZone, locations.countries);
     if (detected) await saveSettings({ collectedFromCountry: detected });
   }
+  const saved = stored.panelDraft || {};
+  addKeywords((saved.keywords || []).map(String).filter(Boolean));
+  for (const place of saved.places || []) addPlace(place);
+  renderDraft();
   await refresh();
 })();
 
-startButton.addEventListener('click', () => void startFromQuery());
-$('query').addEventListener('keydown', (event) => { if (event.key === 'Enter') void startFromQuery(); });
+startButton.addEventListener('click', () => void startSearches());
 stopButton.addEventListener('click', async () => { await request('STOP'); await refresh(); });
 $('tabs').addEventListener('change', () => void saveSettings({ maxTabs: Number($('tabs').value) || 2 }));
 $('resume-block').addEventListener('click', async () => { await request('RESUME_AFTER_HUMAN'); await refresh(); });

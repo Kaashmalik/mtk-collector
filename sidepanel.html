@@ -23,11 +23,28 @@
 
     <section aria-labelledby="find-heading">
       <h2 id="find-heading">Find businesses</h2>
-      <label for="query">What and where</label>
-      <input id="query" maxlength="140" placeholder="dentists in Lahore" autocomplete="off">
-      <div id="presets" class="presets" aria-label="Quick picks"></div>
+      <label for="kw-input">Business types</label>
+      <div class="chipbox" id="kw-box">
+        <ul id="kw-chips" class="chips" aria-label="Chosen business types"></ul>
+        <input id="kw-input" maxlength="200" placeholder="Type, then Enter (dentist, salon…)" autocomplete="off">
+      </div>
+      <p class="muted hint">Add as many as you like. Commas add several at once. Typing “dentists in Lahore” also adds the city.</p>
+      <div id="presets" class="presets" aria-label="Quick picks: tap to add or remove"></div>
+
+      <label for="city-select">Cities</label>
+      <div class="chipbox" id="city-box">
+        <ul id="city-chips" class="chips" aria-label="Chosen cities"></ul>
+      </div>
+      <select id="city-select" aria-label="Add a city"></select>
+      <div id="other-city" class="other-city" hidden>
+        <input id="other-city-name" maxlength="60" placeholder="City or area, e.g. Sialkot" autocomplete="off" aria-label="Other city name">
+        <select id="other-city-country" aria-label="Country of the other city"></select>
+        <button id="other-city-add" type="button">Add</button>
+      </div>
+      <p id="plan-line" class="muted" aria-live="polite"></p>
       <div class="row">
-        <label>How many per search <select id="target"><option value="30">30</option><option value="60" selected>60</option><option value="100">100</option><option value="200">200</option></select></label>
+        <label>How many per search <input id="target" type="number" min="1" max="300" step="1" value="60" list="target-sizes"></label>
+        <datalist id="target-sizes"><option value="30"></option><option value="60"></option><option value="100"></option><option value="200"></option><option value="300"></option></datalist>
         <label>Tabs at once <select id="tabs"><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option></select></label>
       </div>
       <label class="checkbox"><input id="related" type="checkbox" checked> Also search similar names</label>

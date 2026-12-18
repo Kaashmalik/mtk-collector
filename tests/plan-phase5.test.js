@@ -77,7 +77,7 @@ test('P5: the sync request carries an additive versioned envelope and per-item r
   // The additive envelope negotiates client family, version, sources and receipts (§9.1).
   assert.equal(post.body.envelope.schema_version, 2);
   assert.equal(post.body.envelope.client_family, 'collector');
-  assert.equal(post.body.envelope.client_version, '1.3.0');
+  assert.equal(post.body.envelope.client_version, '1.3.1');
   assert.equal(post.body.envelope.receipts_requested, true);
   assert.equal(post.body.envelope.sources.catalog_version, configs['catalog.json'].catalog_version);
   assert.equal(post.body.envelope.sources.packs_version, configs['packs.json'].packs_version);

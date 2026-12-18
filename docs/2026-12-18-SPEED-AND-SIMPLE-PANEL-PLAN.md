@@ -42,3 +42,4 @@ Goal: collect as fast as Eclair, stay accurate, and make the side panel one fiel
 - 2026-12-18: Phases 3 and 4 shipped: two automatic reloads before a pause; places checked in the last 30 days are not reopened and keep `fresh`. 193 tests pass.
 - 2026-12-18: Phases 2 and 5 shipped: tab setting, auto CRM sync per finished job, finish notification. 195 tests pass.
 - 2026-12-18: README and CRM snapshot updated to 1.3.0. Live Chrome run not done yet.
+- 2026-12-18: 1.3.1: several business types × several cities per Start (up to 20 × 10, max 40 searches), MTK Codex city dropdown grouped by country plus "Other city" with a country, typed "How many" (1–300), the chosen lists are remembered. 197 tests pass.

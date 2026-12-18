@@ -52,3 +52,23 @@ test('the collection country comes from the browser timezone', () => {
   assert.equal(MTK.countryFromTimezone('Asia/Karachi', countries), 'PK');
   assert.equal(MTK.countryFromTimezone('Mars/Base', countries), '');
 });
+
+test('several business types × several cities become one search each, deduped and capped', () => {
+  const places = [{ name: 'Lahore', cc: 'PK', region: 'Punjab' }, { name: 'Sialkot', cc: 'PK' }];
+  const { jobs, dropped } = MTK.planJobs(['dairy', 'pharmacy', 'Dairy'], places, { target: 30 });
+  assert.equal(jobs.length, 4, '2 types × 2 cities; the repeated "Dairy" is dropped');
+  assert.deepEqual([...new Set(jobs.map((job) => job.city))], ['Lahore', 'Sialkot']);
+  assert.equal(jobs[0].region, 'Punjab');
+  assert.equal(dropped, 0);
+  const withRelated = MTK.planJobs(['pharmacy'], places.slice(0, 1), { relatedFor: () => ['medical store'] });
+  assert.deepEqual([...withRelated.jobs.map((job) => job.keyword)], ['pharmacy', 'medical store']);
+  const capped = MTK.planJobs(['a', 'b', 'c', 'd', 'e'], places, { max: 6 });
+  assert.equal(capped.jobs.length, 6);
+  assert.equal(capped.dropped, 4);
+  assert.equal(MTK.planJobs([], places).jobs.length, 0);
+});
+
+test('typed business types split on commas, semicolons and new lines', () => {
+  assert.deepEqual([...MTK.splitKeywords(' dentist, dental clinic ;orthodontist\n\n ')], ['dentist', 'dental clinic', 'orthodontist']);
+  assert.deepEqual([...MTK.splitKeywords('')], []);
+});
